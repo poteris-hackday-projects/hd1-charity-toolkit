@@ -45,12 +45,15 @@
 	let ready = $state(false);
 	let error = $state<string | null>(null);
 	let basemap = $state<'modern' | 'osm'>('modern');
+	/** Region chip highlight; null when framed to search results. */
+	let activeRegion = $state<string | null>(null);
 
 	let map: import('leaflet').Map | null = null;
 	let layer: import('leaflet').LayerGroup | null = null;
 	let Lref: typeof import('leaflet') | null = null;
 	let markersById = new Map<string, import('leaflet').CircleMarker>();
 	let tileLayers: import('leaflet').TileLayer[] = [];
+	let lastFitKey = '';
 
 	const colours = {
 		origin: '#18181b',
@@ -109,13 +112,56 @@
 		return escapeHtml(s).replaceAll("'", '&#39;');
 	}
 
-	function paint(opts?: { fit?: boolean }) {
+	function framePoints(): MapPoint[] {
+		const core = points.filter((p) => p.kind === 'focus' || p.kind === 'peer');
+		return core.length ? core : points;
+	}
+
+	function fitKeyFor(pts: MapPoint[]) {
+		return pts
+			.map((p) => `${p.id}:${p.lat.toFixed(5)},${p.lng.toFixed(5)}`)
+			.sort()
+			.join('|');
+	}
+
+	/** Zoom so your charity + peers fill the map (not Whole UK / city presets). */
+	function fitToResults(opts?: { animate?: boolean }) {
+		if (!map || !Lref) return;
+		const frame = framePoints();
+		if (!frame.length) return;
+		const L = Lref;
+		activeRegion = null;
+		lastFitKey = fitKeyFor(frame);
+
+		if (frame.length === 1) {
+			const zoom = 14;
+			if (opts?.animate) map.flyTo([frame[0].lat, frame[0].lng], zoom, { duration: 0.55 });
+			else map.setView([frame[0].lat, frame[0].lng], zoom, { animate: false });
+			return;
+		}
+
+		const bounds = L.latLngBounds(frame.map((p) => [p.lat, p.lng] as [number, number]));
+		// Tight clusters (same street / postcode) still need readable spacing.
+		const latSpan = bounds.getNorth() - bounds.getSouth();
+		const lngSpan = bounds.getEast() - bounds.getWest();
+		if (latSpan < 0.01 || lngSpan < 0.015) {
+			const c = bounds.getCenter();
+			const padLat = Math.max(0.012, latSpan * 0.6);
+			const padLng = Math.max(0.018, lngSpan * 0.6);
+			bounds.extend([c.lat + padLat, c.lng + padLng]);
+			bounds.extend([c.lat - padLat, c.lng - padLng]);
+		}
+
+		const fitOpts = { padding: [52, 52] as [number, number], maxZoom: 15 };
+		if (opts?.animate) map.flyToBounds(bounds, { ...fitOpts, duration: 0.55 });
+		else map.fitBounds(bounds, { ...fitOpts, animate: false });
+	}
+
+	function paint() {
 		if (!map || !layer || !Lref) return;
 		const L = Lref;
 		layer.clearLayers();
 		markersById.clear();
-
-		const latLngs: import('leaflet').LatLngExpression[] = [];
 
 		// Soft halo under peers for depth
 		for (const point of points) {
@@ -152,17 +198,13 @@
 			});
 			marker.addTo(layer);
 			markersById.set(point.id, marker);
-			latLngs.push([point.lat, point.lng]);
 		}
 
-		if (opts?.fit && latLngs.length) {
-			if (latLngs.length === 1) map.setView(latLngs[0], 12);
-			else map.fitBounds(L.latLngBounds(latLngs), { padding: [44, 44], maxZoom: 13 });
-		}
 		map.invalidateSize();
 	}
 
-	export function flyToPoint(lat: number, lng: number, zoom = 13) {
+	export function flyToPoint(lat: number, lng: number, zoom = 14) {
+		activeRegion = null;
 		map?.flyTo([lat, lng], zoom, { duration: 0.6 });
 	}
 
@@ -173,13 +215,15 @@
 				[bounds.south, bounds.west],
 				[bounds.north, bounds.east]
 			]),
-			{ padding: [28, 28], duration: 0.75 }
+			{ padding: [36, 36], maxZoom: 14, duration: 0.75 }
 		);
 	}
 
 	function goRegion(id: string) {
 		const region = MAP_REGIONS.find((r) => r.id === id);
-		if (region) flyToBounds(region.bounds);
+		if (!region) return;
+		activeRegion = id;
+		flyToBounds(region.bounds);
 	}
 
 	function clearTiles() {
@@ -486,22 +530,26 @@
 				L.control.zoom({ position: 'bottomright' }).addTo(map);
 				addBasemap(L, preferredBasemap);
 
-				const region = MAP_REGIONS.find((r) => r.id === preferredRegion) ?? MAP_REGIONS[0];
-				map.fitBounds(
-					[
-						[region.bounds.south, region.bounds.west],
-						[region.bounds.north, region.bounds.east]
-					],
-					{ padding: [28, 28], animate: false }
-				);
-
 				layer = L.layerGroup().addTo(map);
 				ready = true;
 
 				const refresh = () => {
 					if (cancelled || !map) return;
 					map.invalidateSize();
-					paint({ fit: true });
+					paint();
+					if (points.length) fitToResults();
+					else {
+						const region =
+							MAP_REGIONS.find((r) => r.id === preferredRegion) ?? MAP_REGIONS[0];
+						activeRegion = region.id;
+						map.fitBounds(
+							[
+								[region.bounds.south, region.bounds.west],
+								[region.bounds.north, region.bounds.east]
+							],
+							{ padding: [28, 28], animate: false }
+						);
+					}
 				};
 
 				requestAnimationFrame(() => requestAnimationFrame(refresh));
@@ -531,11 +579,31 @@
 	});
 
 	$effect(() => {
-		points;
-		activeId;
+		const pts = points;
+		if (!ready || !map) return;
+		paint();
+		if (!pts.length) {
+			lastFitKey = '';
+			const region = MAP_REGIONS.find((r) => r.id === preferredRegion) ?? MAP_REGIONS[0];
+			activeRegion = region.id;
+			map.fitBounds(
+				[
+					[region.bounds.south, region.bounds.west],
+					[region.bounds.north, region.bounds.east]
+				],
+				{ padding: [28, 28], animate: false }
+			);
+			return;
+		}
+		const key = fitKeyFor(framePoints());
+		if (key !== lastFitKey) fitToResults();
+	});
+
+	$effect(() => {
+		const id = activeId;
 		if (!ready) return;
-		paint({ fit: true });
-		if (activeId) markersById.get(activeId)?.openPopup();
+		paint();
+		if (id) markersById.get(id)?.openPopup();
 	});
 
 	// Lift the dot for the peer card under the pointer, without repainting the map.
@@ -589,8 +657,22 @@
 	{:else}
 		<div class="map-toolbar">
 			<div class="region-row" role="group" aria-label="Jump to region">
+				<button
+					type="button"
+					class="region-btn"
+					class:on={activeRegion === null && points.length > 0}
+					disabled={!points.length}
+					onclick={() => fitToResults({ animate: true })}
+				>
+					Fit results
+				</button>
 				{#each MAP_REGIONS as region}
-					<button type="button" class="region-btn" onclick={() => goRegion(region.id)}>
+					<button
+						type="button"
+						class="region-btn"
+						class:on={activeRegion === region.id}
+						onclick={() => goRegion(region.id)}
+					>
 						{region.label}
 					</button>
 				{/each}
@@ -677,10 +759,21 @@
 			border-color 140ms ease;
 	}
 
-	.region-btn:hover {
-		background: var(--accent-soft);
-		color: var(--accent-ink);
-		border-color: var(--accent-line);
+	.region-btn:hover:not(:disabled) {
+		background: var(--accent-soft, #ccfbf1);
+		color: var(--accent-ink, #115e59);
+		border-color: #99f6e4;
+	}
+
+	.region-btn.on {
+		background: var(--accent, #0f766e);
+		color: #fff;
+		border-color: transparent;
+	}
+
+	.region-btn:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
 	}
 
 	.map-status {

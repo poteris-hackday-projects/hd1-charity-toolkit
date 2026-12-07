@@ -21,6 +21,24 @@
 	import { combineFundingResults } from './shortlist.ts';
 	import { loadSettings } from '#lib/client/settings.js';
 	import { projectCountry } from './handoff.ts';
+	import {
+		buildEvidenceMarkdown,
+		downloadText
+	} from './export-evidence.ts';
+	import {
+		areaNeedBlurb,
+		readStashedAreaNeed,
+		type AreaNeedHandoff
+	} from '#lib/area-need.js';
+	interface PlannerData {
+		liveSearchAvailable: boolean;
+		context: FundingContext;
+		programmes: Opportunity[];
+		now: string;
+		suggestedStart: string;
+		historyUnavailable: boolean;
+		history: { observedThrough: string; matchedPeerIds: string[]; funders: PeerEvidence[] } | null;
+	}
 	let { data, onChangePeers }: { data: PlannerData; onChangePeers?: () => void } = $props();
 	const initial = untrack(() => data);
 	let amount = $state<number | undefined>(initial.context.demo ? 8000 : undefined);
@@ -30,6 +48,12 @@
 	let expense = $state<Expense>('activities');
 	let country = $state<Country>(initial.context.country ?? 'England');
 	let area = $state(initial.context.area);
+	let countryConfirmed = $state(Boolean(initial.context.country) || initial.context.demo);
+	let countrySource = $state<'explicit' | 'inferred' | 'default'>(
+		initial.context.country ? 'inferred' : 'default'
+	);
+	let areaNeed = $state<AreaNeedHandoff | null>(null);
+	let needInserted = $state(false);
 	let liveResult = $state<LiveFundingResponse | null>(null);
 	let liveError = $state('');
 	let formError = $state('');
@@ -43,15 +67,139 @@
 	let nowText = $state(initial.now);
 	onMount(() => {
 		const settings = loadSettings();
-		if (!initial.context.country && !initial.context.demo)
-			country = projectCountry(settings.defaultCountry) ?? 'England';
+		if (!initial.context.country && !initial.context.demo) {
+			const fromSettings = projectCountry(settings.defaultCountry);
+			country = fromSettings ?? 'England';
+			countrySource = fromSettings ? 'inferred' : 'default';
+			countryConfirmed = false;
+		} else if (initial.context.country && !initial.context.demo) {
+			countrySource = 'inferred';
+			countryConfirmed = false;
+		}
 		if (!initial.context.area && !initial.context.demo)
 			area = typeof settings.orgPostcode === 'string' ? settings.orgPostcode.slice(0, 120) : '';
+		const stashed = readStashedAreaNeed();
+		if (stashed) areaNeed = stashed;
+		else if (initial.context.needSummary) {
+			areaNeed = {
+				postcode: '',
+				district: null,
+				country: initial.context.country ?? null,
+				imdDecile: null,
+				populationTotal: null,
+				under16Pct: null,
+				olderPct: null,
+				schools: 0,
+				care: 0,
+				leisure: 0,
+				gapHeadline: null,
+				summary: initial.context.needSummary
+			};
+		}
 		const update = () => (nowText = new Date().toISOString());
 		update();
 		const timer = setInterval(update, 60_000);
 		return () => clearInterval(timer);
 	});
+
+	function confirmCountry() {
+		countryConfirmed = true;
+		countrySource = 'explicit';
+	}
+
+	function insertNeedIntoPurpose() {
+		if (!areaNeed || needInserted) return;
+		const blurb = areaNeedBlurb(areaNeed);
+		description = description.trim()
+			? `${description.trim()}\n\n${blurb}`
+			: blurb;
+		needInserted = true;
+	}
+
+	function exportFundersEvidence() {
+		const programmes = matches
+			.flatMap((item) => (item.kind === 'reviewed' ? [item.match.programme] : []))
+			.slice(0, 12);
+		const md = buildEvidenceMarkdown({
+			title: data.context.name || 'Funding project',
+			purpose: description,
+			area,
+			country,
+			amount: amount ?? null,
+			peers: data.context.peerIds.map((id) => ({ id, name: id })),
+			history: data.history,
+			programmes,
+			areaBrief: areaNeed
+				? {
+						postcode: areaNeed.postcode || area,
+						radiusMiles: 5,
+						centre: {
+							lat: 0,
+							lng: 0,
+							adminDistrict: areaNeed.district,
+							region: null,
+							country: areaNeed.country,
+							lsoa: null,
+							lsoaCode: null,
+							msoa: null
+						},
+						need: {
+							populationTotal: areaNeed.populationTotal,
+							ageBands: [
+								...(areaNeed.under16Pct != null
+									? [{ label: '0–15', count: 0, pct: areaNeed.under16Pct }]
+									: []),
+								...(areaNeed.olderPct != null
+									? [{ label: '60+', count: 0, pct: areaNeed.olderPct }]
+									: [])
+							],
+							imdDecile: areaNeed.imdDecile,
+							imdRank: null,
+							incomeDecile: null,
+							employmentDecile: null,
+							healthDecile: null,
+							olderPeopleDecile: null,
+							childrenDecile: null,
+							areaHectares: null,
+							classification: null,
+							notes: areaNeed.gapHeadline ? [areaNeed.gapHeadline] : []
+						},
+						assets: {
+							schools: Array.from({ length: areaNeed.schools }, (_, i) => ({
+								name: `School ${i + 1}`,
+								kind: 'school' as const,
+								lat: 0,
+								lng: 0,
+								distanceMiles: 0
+							})),
+							care: Array.from({ length: areaNeed.care }, (_, i) => ({
+								name: `Care ${i + 1}`,
+								kind: 'care' as const,
+								lat: 0,
+								lng: 0,
+								distanceMiles: 0
+							})),
+							leisure: Array.from({ length: areaNeed.leisure }, (_, i) => ({
+								name: `Leisure ${i + 1}`,
+								kind: 'leisure' as const,
+								lat: 0,
+								lng: 0,
+								distanceMiles: 0
+							})),
+							source: 'unavailable',
+							note: areaNeed.summary
+						},
+						generatedAt: new Date().toISOString(),
+						sources: ['Peer Finder area brief handoff']
+					}
+				: null
+		});
+		downloadText(
+			`funding-evidence-${new Date().toISOString().slice(0, 10)}.md`,
+			md,
+			'text/markdown'
+		);
+	}
 	let now = $derived(new Date(nowText));
 	let project: FundingProject = $derived({
 		amount: amount ?? 0,
@@ -248,9 +396,30 @@
 				<label for="project-country">Where will the project take place?</label><select
 					id="project-country"
 					bind:value={country}
+					onchange={() => {
+						countryConfirmed = true;
+						countrySource = 'explicit';
+					}}
 				>
 					{#each countries as name}<option>{name}</option>{/each}
 				</select>
+				{#if !countryConfirmed}
+					<div class="country-confirm" role="status">
+						<p>
+							{#if countrySource === 'inferred'}
+								We inferred <strong>{country}</strong> from the peer search location. Confirm it
+								before treating programme country checks as reliable — England &amp; Wales share a
+								register.
+							{:else}
+								Country defaulted to <strong>{country}</strong>. Confirm where the project will run
+								(especially for Wales vs England).
+							{/if}
+						</p>
+						<button type="button" class="confirm-country" onclick={confirmCountry}
+							>Confirm {country}</button
+						>
+					</div>
+				{/if}
 				<label for="project-area">Town or region <span>optional</span></label>
 				<input id="project-area" maxlength="120" placeholder="e.g. East London" bind:value={area} />
 				<details class="extra-details">
@@ -275,6 +444,26 @@
 				</p>
 				{#if formError}<p class="search-notice" role="alert">{formError}</p>{/if}
 			</form>
+			{#if areaNeed}
+				<div class="need-context">
+					<span class="peer-symbol" aria-hidden="true">◎</span>
+					<div>
+						<strong>Local need from Area Brief</strong>
+						<p>{areaNeed.summary}</p>
+						{#if areaNeed.gapHeadline}
+							<p class="need-gap">{areaNeed.gapHeadline}</p>
+						{/if}
+						<button
+							type="button"
+							class="evidence-export"
+							onclick={insertNeedIntoPurpose}
+							disabled={needInserted}
+						>
+							{needInserted ? 'Need added to purpose' : 'Add need evidence to purpose'}
+						</button>
+					</div>
+				</div>
+			{/if}
 			<div class="peer-context">
 				<span class="peer-symbol" aria-hidden="true">↗</span>
 				<div>
@@ -285,8 +474,17 @@
 							We use these connections alongside programme checks. History observed {data.history
 								.observedThrough}.
 						</p>
+						<button type="button" class="evidence-export" onclick={exportFundersEvidence}
+							>Download evidence pack</button
+						>
 					{:else if data.historyUnavailable}<strong>Peer funding history is unavailable</strong>
-						<p>You can still compare programme conditions below.</p>
+						<p>
+							Import the local grant snapshot to unlock peer award evidence (see docs/funders.md), or
+							continue with programme conditions only.
+						</p>
+						<button type="button" class="evidence-export" onclick={exportFundersEvidence}
+							>Download evidence pack</button
+						>
 					{:else}<strong>Add context from your peers</strong>
 						<p>See which funds have supported similar organisations.</p>
 						{#if onChangePeers}
@@ -766,6 +964,62 @@
 		color: #78816e;
 		line-height: 1.6;
 		margin: 5px 0;
+	}
+	.need-context {
+		display: flex;
+		gap: 0.65rem;
+		margin: 0 0 0.85rem;
+		padding: 0.75rem 0.85rem;
+		border-radius: 0.75rem;
+		border: 1px solid #d7e5df;
+		background: #f4f8f7;
+	}
+	.need-context strong {
+		display: block;
+		margin-bottom: 0.25rem;
+	}
+	.need-context p {
+		margin: 0;
+		font-size: 0.86rem;
+		line-height: 1.4;
+		color: #334155;
+	}
+	.need-gap {
+		margin-top: 0.35rem !important;
+		font-weight: 650;
+	}
+	.country-confirm {
+		margin: 0.35rem 0 0.75rem;
+		padding: 0.65rem 0.75rem;
+		border-radius: 0.65rem;
+		border: 1px solid #fde68a;
+		background: #fffbeb;
+		display: grid;
+		gap: 0.45rem;
+	}
+	.country-confirm p {
+		margin: 0;
+		font-size: 0.86rem;
+		line-height: 1.4;
+	}
+	.confirm-country,
+	.evidence-export {
+		appearance: none;
+		border: 1px solid #fdba74;
+		background: #fff;
+		color: #9a3412;
+		font: inherit;
+		font-size: 0.82rem;
+		font-weight: 700;
+		border-radius: 999px;
+		padding: 0.35rem 0.7rem;
+		cursor: pointer;
+		width: fit-content;
+	}
+	.evidence-export {
+		margin-top: 0.45rem;
+		border-color: #99f6e4;
+		color: #0f766e;
 	}
 	.peer-context a {
 		font-size: 10px;

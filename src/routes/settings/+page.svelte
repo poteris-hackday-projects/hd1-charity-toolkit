@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { goto } from '$app/navigation';
 	import { onMount } from 'svelte';
 	import { INCOME_PRESETS, MAP_REGIONS, RADIUS_OPTIONS } from '#lib/data/peers.js';
 	import {
@@ -8,12 +9,20 @@
 		saveSettings,
 		type AppSettings
 	} from '#lib/client/settings.js';
+	import {
+		clearWorkspaces,
+		listWorkspaces,
+		removeWorkspace,
+		setWorkspaceAlert,
+		type SavedWorkspace
+	} from '#lib/client/workspaces.js';
 
 	let { data } = $props();
 
 	let settings = $state<AppSettings>({ ...DEFAULT_SETTINGS });
 	let saved = $state(false);
-	let tab = $state(String(data.tab || 'workspace'));
+	let workspaces = $state<SavedWorkspace[]>([]);
+	const tab = $derived(String(data.tab || 'workspace'));
 
 	const tabs = [
 		{ id: 'workspace', label: 'Workspace', hint: 'Search & map defaults' },
@@ -22,8 +31,15 @@
 		{ id: 'privacy', label: 'Privacy', hint: 'Data & storage' }
 	] as const;
 
+	function openTab(id: string) {
+		if (id === tab) return;
+		void goto(`/settings?tab=${encodeURIComponent(id)}`, {
+			replace: true,
+			reset: false
+		});
+	}
+
 	onMount(() => {
-		tab = data.tab || 'workspace';
 		const loaded = loadSettings();
 		if (data.profile?.displayName && !loaded.displayName) {
 			loaded.displayName = data.profile.displayName;
@@ -35,7 +51,23 @@
 			loaded.orgEmail = data.profile.email;
 		}
 		settings = loaded;
+		workspaces = listWorkspaces();
 	});
+
+	function deleteWorkspace(id: string) {
+		removeWorkspace(id);
+		workspaces = listWorkspaces();
+	}
+
+	function toggleAlert(id: string, enabled: boolean) {
+		setWorkspaceAlert(id, enabled);
+		workspaces = listWorkspaces();
+	}
+
+	function wipeWorkspaces() {
+		clearWorkspaces();
+		workspaces = [];
+	}
 
 	function persist() {
 		saveSettings(settings);
@@ -81,7 +113,7 @@
 				<button
 					type="button"
 					class:on={tab === t.id}
-					onclick={() => (tab = t.id)}
+					onclick={() => openTab(t.id)}
 				>
 					<span class="nav-label">{t.label}</span>
 					<span class="nav-hint">{t.hint}</span>
@@ -161,7 +193,9 @@
 					<label class="field"
 						>Compare limit
 						<select bind:value={settings.compareLimit}>
-							<option value={3}>3 peers (default)</option>
+							{#each [5, 6, 8] as n}
+								<option value={n}>{n} peers{n === 5 ? ' (default)' : ''}</option>
+							{/each}
 						</select>
 					</label>
 				</div>
@@ -277,6 +311,47 @@
 						</select>
 					</label>
 				</div>
+			</section>
+
+			<section class="panel">
+				<div class="panel-title">
+					<h3>Saved searches</h3>
+					<p>Pinned workspace URLs stored in this browser (up to 12).</p>
+				</div>
+				{#if workspaces.length}
+					<ul class="workspace-list">
+						{#each workspaces as ws}
+							<li>
+								<div>
+									<a href={ws.href}>{ws.label}</a>
+									<small class="muted"
+										>{ws.postcode || 'no postcode'} · {new Date(ws.savedAt).toLocaleString(
+											'en-GB'
+										)}{#if ws.alertEnabled}
+											· alert on{/if}</small
+									>
+								</div>
+								<div class="workspace-actions">
+									<button
+										type="button"
+										class="secondary"
+										onclick={() => toggleAlert(ws.id, !ws.alertEnabled)}
+										>{ws.alertEnabled ? 'Mute alert' : 'Enable alert'}</button
+									>
+									<button type="button" class="secondary" onclick={() => deleteWorkspace(ws.id)}
+										>Remove</button
+									>
+								</div>
+							</li>
+						{/each}
+					</ul>
+					<p class="muted">
+						Alerts are stored as a preference for now — delivery (email/push) is next.
+					</p>
+					<button type="button" class="secondary" onclick={wipeWorkspaces}>Clear all saved</button>
+				{:else}
+					<p class="muted">No saved searches yet. Use <strong>Save search</strong> on the workspace.</p>
+				{/if}
 			</section>
 		{:else if tab === 'organisation'}
 			<header class="panel-head">
@@ -842,12 +917,6 @@
 		word-break: break-word;
 	}
 
-	.register-form {
-		display: grid;
-		gap: 1rem;
-		justify-items: start;
-	}
-
 	.bullets {
 		margin: 0;
 		padding-left: 1.15rem;
@@ -886,26 +955,6 @@
 		margin: 0;
 	}
 
-	.banner {
-		margin: 0;
-		padding: 0.7rem 0.9rem;
-		border-radius: 0.65rem;
-		font-size: 0.9rem;
-		font-weight: 600;
-	}
-
-	.banner.ok {
-		background: var(--accent-soft);
-		border: 1px solid var(--accent-line);
-		color: #065f46;
-	}
-
-	.banner.error {
-		background: #fef2f2;
-		border: 1px solid #fecaca;
-		color: var(--danger);
-	}
-
 	.accent,
 	.secondary {
 		display: inline-flex;
@@ -940,6 +989,37 @@
 		color: var(--accent-ink);
 	}
 
+	.workspace-list {
+		list-style: none;
+		margin: 0 0 0.75rem;
+		padding: 0;
+		display: grid;
+		gap: 0.55rem;
+	}
+	.workspace-list li {
+		display: flex;
+		justify-content: space-between;
+		gap: 0.75rem;
+		align-items: center;
+		padding: 0.65rem 0.75rem;
+		border: 1px solid var(--line);
+		border-radius: 0.65rem;
+		background: #fff;
+	}
+	.workspace-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.4rem;
+	}
+	.workspace-list a {
+		font-weight: 700;
+		color: var(--accent-ink);
+		text-decoration: none;
+	}
+	.workspace-list small {
+		display: block;
+		margin-top: 0.2rem;
+	}
 	.muted {
 		color: var(--mute);
 		font-size: 0.86rem;

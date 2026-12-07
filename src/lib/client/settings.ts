@@ -42,10 +42,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
 	requireAccounts: false,
 	mapBasemap: 'modern',
 	defaultMapRegion: 'uk',
-	mapFlyZoom: 12,
+	mapFlyZoom: 14,
 	compactFilters: true,
 	autoOpenTopMatch: true,
-	compareLimit: 3, // default compare shortlist size
+	compareLimit: 5, // default compare shortlist size
 	peerResultLimit: 20,
 	defaultTrusteeMode: 'charities',
 	orgName: '',
@@ -95,7 +95,7 @@ export function loadSettings(): AppSettings {
 				? region
 				: DEFAULT_SETTINGS.defaultMapRegion) as AppSettings['defaultMapRegion'],
 			mapFlyZoom: clampInt(parsed.mapFlyZoom, DEFAULT_SETTINGS.mapFlyZoom, 8, 16),
-			compareLimit: 3,
+			compareLimit: clampInt(parsed.compareLimit, DEFAULT_SETTINGS.compareLimit, 5, 8),
 			peerResultLimit: clampInt(parsed.peerResultLimit, DEFAULT_SETTINGS.peerResultLimit, 10, 28),
 			defaultTrusteeMode:
 				parsed.defaultTrusteeMode === 'charities' ? 'charities' : 'people'

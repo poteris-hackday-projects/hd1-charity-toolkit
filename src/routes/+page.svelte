@@ -1,11 +1,17 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { fundingLink } from '#lib/funding/handoff.ts';
 	import WorkspaceFunders from '#lib/funding/WorkspaceFunders.svelte';
+	import {
+		buildEvidenceMarkdown,
+		downloadText,
+		type EvidencePackInput
+	} from '#lib/funding/export-evidence.ts';
 	import PeerMap from '#lib/components/PeerMap.svelte';
 	import TrusteeChart from '#lib/components/TrusteeChart.svelte';
+	import AreaBriefPanel from '#lib/components/AreaBriefPanel.svelte';
 	import {
 		assess,
 		complementsBetween,
@@ -23,6 +29,12 @@
 		slugForFilename,
 		type AppSettings
 	} from '#lib/client/settings.js';
+	import {
+		listWorkspaces,
+		removeWorkspace,
+		saveWorkspace,
+		type SavedWorkspace
+	} from '#lib/client/workspaces.js';
 	import { detectCurrentLocation } from '#lib/client/location.js';
 	import {
 		INCOME_PRESETS,
@@ -39,6 +51,11 @@
 	import PlacePanel from '#lib/place/shell/PlacePanel.svelte';
 	import PlaceDetailSections from '#lib/place/shell/PlaceDetailSections.svelte';
 	import PlaceAboutSections from '#lib/place/shell/PlaceAboutSections.svelte';
+	import type { AreaBrief, GapInsight } from '#lib/area-types.js';
+	import { buildGapInsight } from '#lib/area-gap.js';
+	import { compactAreaNeed, stashAreaNeed } from '#lib/area-need.js';
+	import { rankContacts } from '#lib/contact-rank.js';
+	import { openPartnerPackPrint } from '#lib/partner-pack.js';
 
 	let { data } = $props();
 
@@ -50,17 +67,25 @@
 	}
 	let selected = $state<string[]>([]);
 	let activeId = $state<string | null>(null);
+	let areaBrief = $state<AreaBrief | null>(null);
+	let areaGap = $state<GapInsight | null>(null);
+	let areaBusy = $state(false);
+	let areaError = $state<string | null>(null);
+	let savedWorkspaces = $state<SavedWorkspace[]>([]);
+	let workspaceSavedNote = $state<string | null>(null);
 	let busy = $state(false);
 	let hoverPeerId = $state<string | null>(null);
 	let limitNote = $state('');
 	let copied = $state(false);
+	let addressCopied = $state(false);
 	let filtersOpen = $state(false);
 	let accountMenuOpen = $state(false);
 	let purposeQuery = $state('');
 	let purposeSuggestOpen = $state(false);
 	let purposeHighlight = $state(-1);
 	let postcodeQuery = $state('');
-	let sortQuery = $state<'match' | 'distance' | 'income'>('match');
+	let sortQuery = $state<'match' | 'distance' | 'income' | 'contact'>('match');
+	let partnerPackNote = $state<string | null>(null);
 	let radiusQuery = $state(DEFAULT_SETTINGS.defaultRadius);
 	let incomeQuery = $state(DEFAULT_SETTINGS.defaultIncomePreset);
 	let locating = $state(false);
@@ -109,9 +134,24 @@
 		trustees: { name: string; chair: boolean; appointment: string | null }[];
 	} | null>(null);
 
+	function peerAddress(peer: { area?: string | null; postcode?: string | null }) {
+		return [peer.area, peer.postcode].filter((part) => Boolean(part && String(part).trim())).join(', ');
+	}
+
 	const filters = $derived(data.filters);
 	const peers = $derived(data.peers ?? []);
-	/** Client reorder so Best match / Nearest / Income apply immediately. */
+	const trusteeGraph = $derived(data.trusteeGraph ?? { trustees: [], boards: [], sharedCount: 0 });
+	const trusteeOverlapIds = $derived.by(() => {
+		const ids = new Set<string>();
+		for (const person of trusteeGraph.trustees) {
+			if (person.charities.length < 2) continue;
+			for (const c of person.charities) ids.add(c.id);
+		}
+		return ids;
+	});
+	const contactRanks = $derived(rankContacts(peers, { sharedTrusteeIds: trusteeOverlapIds }));
+	const contactRankById = $derived(new Map(contactRanks.map((r) => [r.id, r])));
+	/** Client reorder so Best match / Nearest / Income / Contact apply immediately. */
 	const sortedPeers = $derived.by(() => {
 		const list = [...peers];
 		if (sortQuery === 'distance') {
@@ -127,6 +167,12 @@
 				if (b.income == null) return -1;
 				return b.income - a.income || b.score.total - a.score.total;
 			});
+		} else if (sortQuery === 'contact') {
+			list.sort((a, b) => {
+				const ra = contactRankById.get(a.id)?.score ?? 0;
+				const rb = contactRankById.get(b.id)?.score ?? 0;
+				return rb - ra || b.score.total - a.score.total;
+			});
 		} else {
 			list.sort((a, b) => b.score.total - a.score.total);
 		}
@@ -138,6 +184,7 @@
 			.filter((p): p is (typeof sortedPeers)[number] => Boolean(p))
 	);
 	const fundingPeers = $derived(comparePeers.length ? comparePeers : sortedPeers);
+	const areaNeed = $derived(compactAreaNeed(areaBrief, areaGap));
 	const fundersHref = $derived(
 		fundingLink(
 			data.focus,
@@ -145,8 +192,9 @@
 			filters.q || data.focus?.description || '',
 			{
 				area: [data.origin?.adminDistrict, filters.postcode].filter(Boolean).join(', '),
-				country: filters.country,
-				returnTo: `${page.url.pathname}${page.url.search}`
+				country: data.origin?.country || filters.country,
+				returnTo: `${page.url.pathname}${page.url.search}`,
+				needSummary: areaNeed?.summary ?? null
 			}
 		)
 	);
@@ -160,6 +208,7 @@
 						number: data.focus.number,
 						purpose: data.focus.description,
 						area: data.focus.area ?? null,
+						postcode: data.focus.postcode ?? null,
 						income: data.focus.income,
 						distanceMiles: null as number | null,
 						score: null as { total: number } | null,
@@ -170,10 +219,17 @@
 			sortedPeers[0] ??
 			null
 	);
+	const spotlightAddress = $derived(
+		mapSpotlight
+			? peerAddress({
+					area: mapSpotlight.area,
+					postcode: 'postcode' in mapSpotlight ? (mapSpotlight.postcode as string | null) : null
+				})
+			: ''
+	);
 	const spotlightIsPeer = $derived(
 		Boolean(mapSpotlight && sortedPeers.some((p) => p.id === mapSpotlight.id))
 	);
-	const trusteeGraph = $derived(data.trusteeGraph ?? { trustees: [], boards: [], sharedCount: 0 });
 	const selectedTrustee = $derived(
 		trusteeGraph.trustees.find((t: TrusteeNode) => t.id === selectedTrusteeId) ?? null
 	);
@@ -186,6 +242,16 @@
 			comparePeers.map((p) => p.id)
 		)
 	);
+	/** Peer ids that share a trustee with another selected/compare peer. */
+	const overlapPeerIds = $derived.by(() => {
+		const ids = new Set<string>();
+		for (const person of compareSharedTrustees) {
+			for (const c of person.charities) {
+				if (selected.includes(c.id)) ids.add(c.id);
+			}
+		}
+		return ids;
+	});
 	const userName = $derived(data.user?.username ?? page.data.user?.username ?? null);
 	const displayLabel = $derived(settings.displayName.trim() || userName);
 	const filteredTrustees = $derived(
@@ -281,7 +347,6 @@
 
 	onMount(() => {
 		const loaded = loadSettings();
-		loaded.compareLimit = 3;
 		settings = loaded;
 		filtersOpen = !loaded.compactFilters;
 		trusteeMode = 'charities';
@@ -290,10 +355,182 @@
 		sortQuery = (filters.sort as typeof sortQuery) || loaded.defaultSort;
 		radiusQuery = filters.radius ?? loaded.defaultRadius;
 		incomeQuery = filters.incomePreset || loaded.defaultIncomePreset;
+		savedWorkspaces = listWorkspaces();
 		if (!filters.postcode) {
 			void useCurrentLocation({ silent: true, persist: !loaded.orgPostcode });
 		}
 	});
+
+	$effect(() => {
+		const pc = filters.postcode || postcodeQuery.trim();
+		const radius = filters.radius ?? settings.defaultRadius;
+		if (!pc || data.idle) {
+			areaBrief = null;
+			areaGap = null;
+			areaError = null;
+			areaBusy = false;
+			return;
+		}
+		let cancelled = false;
+		areaBusy = true;
+		areaError = null;
+		const qs = new URLSearchParams({
+			postcode: pc,
+			radius: String(radius)
+		});
+		void fetch(`/api/area-brief?${qs}`)
+			.then(async (res) => {
+				const payload = (await res.json()) as {
+					brief?: AreaBrief;
+					error?: string;
+				};
+				if (cancelled) return;
+				if (!res.ok) {
+					areaBrief = null;
+					areaGap = null;
+					areaError = payload.error || 'Could not load area brief';
+					return;
+				}
+				areaBrief = payload.brief ?? null;
+			})
+			.catch(() => {
+				if (cancelled) return;
+				areaBrief = null;
+				areaGap = null;
+				areaError = 'Could not load area brief';
+			})
+			.finally(() => {
+				if (!cancelled) areaBusy = false;
+			});
+		return () => {
+			cancelled = true;
+		};
+	});
+
+	$effect(() => {
+		areaGap = buildGapInsight(
+			areaBrief,
+			sortedPeers.map((p) => ({
+				tags: p.tags,
+				sharedTags: p.sharedTags,
+				purpose: p.purpose
+			})),
+			filters.q ?? ''
+		);
+	});
+
+	$effect(() => {
+		stashAreaNeed(areaNeed);
+	});
+
+	function pinWorkspace() {
+		const href = `${page.url.pathname}${page.url.search}` || '/';
+		if (data.idle || href === '/') {
+			workspaceSavedNote = 'Run a search first';
+			setTimeout(() => (workspaceSavedNote = null), 1600);
+			return;
+		}
+		const entry = saveWorkspace({
+			label: [filters.q, filters.postcode].filter(Boolean).join(' · ') || 'Saved search',
+			href,
+			selectedPeerIds: selected,
+			purpose: filters.q ?? '',
+			postcode: filters.postcode ?? '',
+			alertEnabled: false
+		});
+		savedWorkspaces = listWorkspaces();
+		workspaceSavedNote = `Saved “${entry.label}”`;
+		setTimeout(() => (workspaceSavedNote = null), 1800);
+	}
+
+	function deleteWorkspace(id: string) {
+		removeWorkspace(id);
+		savedWorkspaces = listWorkspaces();
+	}
+
+	function prepareFundersHandoff() {
+		stashAreaNeed(areaNeed);
+	}
+
+	function exportEvidencePack() {
+		const packPeers = (comparePeers.length ? comparePeers : sortedPeers).slice(0, 30);
+		const pack: EvidencePackInput = {
+			title: settings.orgName || data.focus?.name || 'Charity Peer Finder project',
+			purpose: filters.q || data.focus?.description || '',
+			area: [data.origin?.adminDistrict, filters.postcode].filter(Boolean).join(', '),
+			country: data.origin?.country || undefined,
+			peers: packPeers.map((p) => {
+				const contact = contactRankById.get(p.id);
+				return {
+					id: p.id,
+					name: p.name,
+					number: p.number,
+					purpose: p.purpose,
+					area: p.area,
+					postcode: p.postcode,
+					income: p.income,
+					distanceMiles: p.distanceMiles,
+					tags: p.tags,
+					score: p.score,
+					contactRank: contact?.rank ?? null,
+					contactReasons: contact?.reasons ?? []
+				};
+			}),
+			areaBrief,
+			gap: areaGap
+		};
+		const md = buildEvidenceMarkdown(pack);
+		const stamp = new Date().toISOString().slice(0, 10);
+		downloadText(
+			`evidence-pack-${slugForFilename(filters.postcode || 'area') || 'area'}-${stamp}.md`,
+			md,
+			'text/markdown'
+		);
+	}
+
+	function exportPartnerPack() {
+		try {
+			const packPeers = (comparePeers.length ? comparePeers : sortedPeers.slice(0, 10)).slice(
+				0,
+				12
+			);
+			openPartnerPackPrint({
+				title: settings.orgName || data.focus?.name || 'Partner shortlist',
+				purpose: filters.q || data.focus?.description || '',
+				postcode: filters.postcode ?? '',
+				area: data.origin?.adminDistrict ?? '',
+				peers: packPeers.map((p) => {
+					const contact = contactRankById.get(p.id);
+					return {
+						name: p.name,
+						number: p.number,
+						purpose: p.purpose,
+						area: p.area,
+						postcode: p.postcode,
+						income: p.income,
+						distanceMiles: p.distanceMiles,
+						website: p.website,
+						score: p.score,
+						contactRank: contact?.rank ?? null,
+						contactReasons: contact?.reasons ?? []
+					};
+				}),
+				sharedTrustees: compareSharedTrustees.map((person) => ({
+					name: person.name,
+					charities: person.charities
+						.filter((c) => selected.includes(c.id) || packPeers.some((p) => p.id === c.id))
+						.map((c) => c.name)
+				})),
+				areaBrief,
+				gap: areaGap
+			});
+			partnerPackNote = 'Partner pack opened';
+			setTimeout(() => (partnerPackNote = null), 1600);
+		} catch (e) {
+			partnerPackNote = (e as Error).message || 'Could not open partner pack';
+			setTimeout(() => (partnerPackNote = null), 2400);
+		}
+	}
 
 	$effect(() => {
 		purposeQuery = filters.q ?? '';
@@ -312,7 +549,7 @@
 			postcodeQuery = loc.postcode;
 			locateLabel = loc.adminDistrict || loc.postcode;
 			if (opts?.persist !== false) {
-				settings = { ...settings, orgPostcode: loc.postcode, compareLimit: 3 };
+				settings = { ...settings, orgPostcode: loc.postcode };
 				saveSettings(settings);
 			}
 		} catch (e) {
@@ -441,16 +678,52 @@
 	}
 
 	function openTrustee(id: string) {
+		if (view === 'trustees' && trusteePick === 'person' && selectedTrusteeId === id) {
+			selectedTrusteeId = null;
+			trusteePick = 'list';
+			return;
+		}
 		selectedTrusteeId = id;
 		trusteePick = 'person';
 		view = 'trustees';
 	}
 
 	function openBoard(id: string) {
+		if (view === 'trustees' && trusteePick === 'board' && selectedBoardId === id) {
+			selectedBoardId = null;
+			lookupBoard = null;
+			trusteePick = 'list';
+			return;
+		}
 		selectedBoardId = id;
 		lookupBoard = null;
 		trusteePick = 'board';
 		view = 'trustees';
+	}
+
+	/** Jump from a matched peer’s board insight into the full trustee chart. */
+	function openPeerBoard(id: string) {
+		const peer = peerById.get(id);
+		const inGraph = trusteeGraph.boards.some((b) => b.id === id);
+		if (!inGraph && peer) {
+			lookupBoard = {
+				id: peer.id,
+				name: peer.name,
+				number: peer.number,
+				href: peer.href,
+				trustees: peer.trustees ?? []
+			};
+		} else {
+			lookupBoard = null;
+		}
+		selectedBoardId = id;
+		selectedTrusteeId = null;
+		trusteePick = 'board';
+		trusteeMode = 'charities';
+		view = 'trustees';
+		queueMicrotask(() =>
+			document.getElementById('trustee-chart')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+		);
 	}
 
 	/** Open Trustees on the current search/selected charity so it appears immediately. */
@@ -479,7 +752,7 @@
 	}
 
 	function toggleCompare(id: string) {
-		const limit = 3;
+		const limit = settings.compareLimit;
 		limitNote = '';
 		if (selected.includes(id)) selected = selected.filter((x) => x !== id);
 		else if (selected.length < limit) selected = [...selected, id];
@@ -489,6 +762,22 @@
 		}
 		brief = null;
 		briefError = null;
+	}
+
+	async function copyText(value: string, kind: 'link' | 'address' = 'link') {
+		if (!value) return;
+		try {
+			await navigator.clipboard.writeText(value);
+			if (kind === 'address') {
+				addressCopied = true;
+				setTimeout(() => (addressCopied = false), 1600);
+			} else {
+				copied = true;
+				setTimeout(() => (copied = false), 1600);
+			}
+		} catch {
+			/* ignore */
+		}
 	}
 
 	function siteHref(url: string | null | undefined) {
@@ -506,7 +795,7 @@
 				headers: { 'content-type': 'application/json' },
 				body: JSON.stringify({
 					query: filters.q,
-					maxPeers: 3,
+					maxPeers: settings.compareLimit,
 					requester:
 						settings.briefIncludeOrgProfile && (settings.orgName || settings.orgNumber)
 							? {
@@ -559,10 +848,6 @@
 		} finally {
 			briefBusy = false;
 		}
-	}
-
-	function barWidth(value: number, max = 40) {
-		return `${Math.max(4, Math.min(100, (value / max) * 100))}%`;
 	}
 
 	function matchPct(value: number, max: number) {
@@ -648,13 +933,7 @@
 	}
 
 	async function copyLink() {
-		try {
-			await navigator.clipboard.writeText(page.url.href);
-			copied = true;
-			setTimeout(() => (copied = false), 1600);
-		} catch {
-			/* ignore */
-		}
+		await copyText(page.url.href, 'link');
 	}
 
 	$effect(() => {
@@ -664,10 +943,13 @@
 
 	$effect(() => {
 		const list = sortedPeers;
-		const preferTop = settings.autoOpenTopMatch;
+		void data.elapsedMs;
+		// Don't reset shortlist when location/settings saves rewrite `settings`.
+		const preferTop = untrack(() => settings.autoOpenTopMatch);
 		activeId = preferTop && list[0] ? list[0].id : null;
-		// Default compare shortlist: top 3 under the active sort
-		selected = list.slice(0, 3).map((p) => p.id);
+		// Default compare shortlist: top N under the active sort
+		const limit = untrack(() => settings.compareLimit);
+		selected = list.slice(0, limit).map((p) => p.id);
 		brief = null;
 		briefError = null;
 	});
@@ -679,98 +961,117 @@
 <div class="app">
 	<header class="top">
 		<div class="brand">
-			<a class="wordmark" href="/">Charity Peer Finder</a>
-			<span class="brand-pipe" aria-hidden="true"></span>
-			<p class="brand-desc">Find similar organisations by purpose, size and location</p>
+			<a
+				class="wordmark"
+				href="/"
+				title="Find similar organisations by purpose, size and location"
+				>Charity Peer Finder</a
+			>
 		</div>
-		<nav class="top-nav" aria-label="Views">
-			<button
-				type="button"
-				class="ghost"
-				class:on={view === 'workspace'}
-				onclick={() => (view = 'workspace')}>Workspace</button
-			>
-			<button
-				type="button"
-				class="ghost"
-				class:on={view === 'funders'}
-				aria-current={view === 'funders' ? 'page' : undefined}
-				onclick={openFunders}>Funders</button
-			>
-			<button
-				type="button"
-				class="ghost"
-				class:on={view === 'compare'}
-				onclick={() => (view = 'compare')}
-				>Collaborate{selected.length ? ` · ${selected.length}` : ''}</button
-			>
-			<button
-				type="button"
-				class="ghost"
-				class:on={view === 'trustees'}
-				onclick={showTrustees}
-				>Trustees{trusteeGraph.sharedCount ? ` · ${trusteeGraph.sharedCount}` : ''}</button
-			>
-			<button
-				type="button"
-				class="ghost"
-				class:on={view === 'about'}
-				onclick={() => (view = 'about')}>Sources</button
-			>
-		</nav>
-		<div class="top-actions">
-			<button type="button" class="secondary" onclick={copyLink} disabled={data.idle}
-				>{copied ? 'Link copied' : 'Share'}</button
-			>
-			<button type="button" class="secondary" onclick={exportCsv} disabled={!peers.length}
-				>Export</button
-			>
-			{#if userName}
-				<div class="account-menu">
-					<button
-						type="button"
-						class="account-trigger"
-						aria-haspopup="menu"
-						aria-expanded={accountMenuOpen}
-						onclick={(e) => {
-							e.stopPropagation();
-							accountMenuOpen = !accountMenuOpen;
-						}}
-					>
-						<span class="account-avatar" aria-hidden="true"
-							>{(displayLabel ?? userName).slice(0, 1).toUpperCase()}</span
+		<div class="top-toolbar">
+			<nav class="top-nav" aria-label="Views">
+				<button
+					type="button"
+					class="ghost"
+					class:on={view === 'workspace'}
+					onclick={() => (view = 'workspace')}>Workspace</button
+				>
+				<a class="funder-link" href={fundersHref} onclick={prepareFundersHandoff}>Funders</a>
+				<button
+					type="button"
+					class="ghost"
+					class:on={view === 'compare'}
+					onclick={() => (view = 'compare')}
+					>Compare{selected.length ? ` · ${selected.length}` : ''}</button
+				>
+				<button
+					type="button"
+					class="ghost"
+					class:on={view === 'trustees'}
+					onclick={showTrustees}
+					>Trustees{trusteeGraph.sharedCount ? ` · ${trusteeGraph.sharedCount}` : ''}</button
+				>
+				<button
+					type="button"
+					class="ghost"
+					class:on={view === 'about'}
+					onclick={() => (view = 'about')}>Sources</button
+				>
+			</nav>
+			<div class="top-actions">
+				<button type="button" class="secondary" onclick={pinWorkspace} disabled={data.idle}
+					>{workspaceSavedNote ?? 'Save'}</button
+				>
+				<button type="button" class="secondary" onclick={copyLink} disabled={data.idle}
+					>{copied ? 'Copied' : 'Share'}</button
+				>
+				<button type="button" class="secondary" onclick={exportCsv} disabled={!peers.length}
+					>CSV</button
+				>
+				<button
+					type="button"
+					class="secondary"
+					onclick={exportEvidencePack}
+					disabled={data.idle && !areaBrief}
+					>Evidence</button
+				>
+				<button
+					type="button"
+					class="secondary"
+					onclick={exportPartnerPack}
+					disabled={!peers.length}
+					>{partnerPackNote ?? 'PDF'}</button
+				>
+				{#if userName}
+					<div class="account-menu">
+						<button
+							type="button"
+							class="account-trigger"
+							aria-haspopup="menu"
+							aria-expanded={accountMenuOpen}
+							onclick={(e) => {
+								e.stopPropagation();
+								accountMenuOpen = !accountMenuOpen;
+							}}
 						>
-						<span class="account-name">{displayLabel}</span>
-						<span class="account-caret chev down" aria-hidden="true"></span>
-					</button>
-					{#if accountMenuOpen}
-						<div class="account-dropdown" role="menu">
-							<div class="account-dropdown-head">
-								<span class="account-avatar lg" aria-hidden="true"
-									>{(displayLabel ?? userName).slice(0, 1).toUpperCase()}</span
-								>
-								<div>
-									<strong>{displayLabel}</strong>
-									<p class="muted">
-										{userName}{#if settings.orgName} · {settings.orgName}{/if}
-									</p>
+							<span class="account-avatar" aria-hidden="true"
+								>{(displayLabel ?? userName).slice(0, 1).toUpperCase()}</span
+							>
+							<span class="account-name">{displayLabel}</span>
+							<span class="account-caret" aria-hidden="true">▾</span>
+						</button>
+						{#if accountMenuOpen}
+							<div class="account-dropdown" role="menu">
+								<div class="account-dropdown-head">
+									<span class="account-avatar lg" aria-hidden="true"
+										>{(displayLabel ?? userName).slice(0, 1).toUpperCase()}</span
+									>
+									<div>
+										<strong>{displayLabel}</strong>
+										<p class="muted">
+											{userName}{#if settings.orgName} · {settings.orgName}{/if}
+										</p>
+									</div>
 								</div>
+								<a
+									href="/settings"
+									role="menuitem"
+									class="menu-link"
+									onclick={() => (accountMenuOpen = false)}>Settings</a
+								>
+								<button
+									type="button"
+									role="menuitem"
+									onclick={() => {
+										accountMenuOpen = false;
+										view = 'about';
+									}}>Sources &amp; APIs</button
+								>
 							</div>
-							<a href="/settings" role="menuitem" class="menu-link" onclick={() => (accountMenuOpen = false)}
-								>Settings</a
-							>
-							<button
-								type="button"
-								role="menuitem"
-								onclick={() => {
-									accountMenuOpen = false;
-									view = 'about';
-								}}>Sources &amp; APIs</button
-							>
-						</div>
-					{/if}
-				</div>
-			{/if}
+						{/if}
+					</div>
+				{/if}
+			</div>
 		</div>
 	</header>
 
@@ -882,6 +1183,7 @@
 				</div>
 				<select class="sort-input" name="sort" aria-label="Sort by" bind:value={sortQuery}>
 					<option value="match">Best match</option>
+					<option value="contact">Contact first</option>
 					<option value="distance">Nearest</option>
 					<option value="income">Highest income</option>
 				</select>
@@ -920,7 +1222,9 @@
 							? 'nearest'
 							: sortQuery === 'income'
 								? 'highest income'
-								: 'best match'}
+								: sortQuery === 'contact'
+									? 'who to contact first'
+									: 'best match'}
 					{:else if locateLabel}
 						Location · {locateLabel}
 					{/if}
@@ -1322,7 +1626,7 @@
 						{/if}
 					</aside>
 
-					<div class="trustee-detail">
+					<div class="trustee-detail" id="trustee-chart">
 						{#if trusteePick === 'person' && selectedTrustee}
 							<div class="chart-head">
 								<h2>Trustee → charities</h2>
@@ -1486,8 +1790,8 @@
 				<div>
 					<h1>Side-by-side peers</h1>
 					<p class="muted">
-						Select up to 3 organisations (top 3 selected by default), then generate a partnership brief from public
-						register text.
+						Select up to {settings.compareLimit} organisations (top {settings.compareLimit} selected by
+						default), then generate a partnership brief from public register text.
 					</p>
 				</div>
 				{#if comparePeers.length && settings.aiBriefEnabled}
@@ -1505,11 +1809,15 @@
 				</div>
 			{:else}
 				{#if compareSharedTrustees.length}
-					<div class="shared-trustees">
-						<p class="muted">
-							{compareSharedTrustees.length} possible shared trustee{compareSharedTrustees.length === 1
-								? ''
-								: 's'} (matched by name) across the selected charities
+					<div class="shared-trustees alert">
+						<p class="kicker">Trustee overlap alert</p>
+						<p class="overlap-lead">
+							<strong
+								>{compareSharedTrustees.length} shared trustee{compareSharedTrustees.length === 1
+									? ''
+									: 's'}</strong
+							>
+							across your compare shortlist — useful for partnership intros and conflict checks.
 						</p>
 						<ul>
 							{#each compareSharedTrustees as person}
@@ -1527,6 +1835,10 @@
 							{/each}
 						</ul>
 					</div>
+				{:else if comparePeers.length >= 2}
+					<p class="muted overlap-none">
+						No shared trustees detected across the current shortlist.
+					</p>
 				{/if}
 				{#if !settings.aiBriefEnabled}
 					<p class="brief-hint muted">AI briefs are disabled in Settings.</p>
@@ -1699,43 +2011,61 @@
 	{:else if view === 'workspace' && (!data.idle || place.enabled)}
 		<section class="workspace" class:loading={busy} aria-busy={busy}>
 			{#if data.focus}
-				<article class="focus">
+				<article class="focus focus-compact">
 					<div class="focus-copy">
 						<h1>{data.focus.name}</h1>
-						<p class="muted clamp">{data.focus.description}</p>
 						<div class="tags">
 							<span class="tag">#{data.focus.number}</span>
 							{#if data.focus.income != null}
-								<span class="tag">{money(data.focus.income)} income</span>
+								<span class="tag">{money(data.focus.income)}</span>
 							{/if}
 							{#if data.focus.postcode}<span class="tag">{data.focus.postcode}</span>{/if}
-							{#each data.focus.tags.slice(0, 5) as tag}
+							{#each data.focus.tags.slice(0, 3) as tag}
 								<span class="tag accent">{tag}</span>
 							{/each}
 						</div>
 					</div>
 					<div class="focus-actions">
 						<button type="button" class="btn secondary" onclick={showTrustees}
-							>View trustees</button
+							>Trustees</button
 						>
 						{#if data.focus.href}
 							<a class="btn secondary" href={data.focus.href} target="_blank" rel="noreferrer"
-								>Open profile</a
-							>
-						{/if}
-						{#if siteHref(data.focus.website)}
-							<a
-								class="btn secondary"
-								href={siteHref(data.focus.website)!}
-								target="_blank"
-								rel="noreferrer">Website</a
+								>Profile</a
 							>
 						{/if}
 					</div>
 				</article>
 			{/if}
 
-			{#if !data.searchError && (data.focus || peers.length)}{@render fundingNextStep()}{/if}
+			{#if areaGap && areaGap.severity !== 'low'}
+				<div
+					class="gap-banner"
+					class:high={areaGap.severity === 'high'}
+					class:medium={areaGap.severity === 'medium'}
+				>
+					<strong>{areaGap.headline}</strong>
+					<span class="muted">{areaGap.detail}</span>
+				</div>
+			{/if}
+
+			{#if savedWorkspaces.length}
+				<details class="saved-fold workspace-tools">
+					<summary>Saved searches ({savedWorkspaces.length})</summary>
+					<ul>
+						{#each savedWorkspaces.slice(0, 6) as ws}
+							<li>
+								<a href={ws.href}>{ws.label}</a>
+								<button
+									type="button"
+									class="ghost tiny-btn"
+									onclick={() => deleteWorkspace(ws.id)}>Remove</button
+								>
+							</li>
+						{/each}
+					</ul>
+				</details>
+			{/if}
 
 			<div class="split" class:with-place={place.enabled}>
 				<div class="map-col">
@@ -1772,39 +2102,57 @@
 
 					<aside class="map-dock" aria-label="Selected peer">
 						<div class="dock-card inspect-dock">
-							<p class="dock-label muted"
-								>{activePeer ? 'Selected' : data.focus && !activePeer ? 'Focus charity' : 'Top match'}</p
-							>
 							{#if mapSpotlight}
-								<strong class="dock-title">{mapSpotlight.name}</strong>
-								<p class="muted dock-meta">
-									#{mapSpotlight.number}
-									{#if mapSpotlight.area}· {mapSpotlight.area}{/if}
-									{#if mapSpotlight.distanceMiles != null}· {mapSpotlight.distanceMiles} mi{/if}
-									{#if mapSpotlight.income != null}· {money(mapSpotlight.income)}{/if}
-									{#if mapSpotlight.score}· match {mapSpotlight.score.total}{/if}
-								</p>
-								<p class="muted dock-purpose">{(mapSpotlight.purpose ?? '').slice(0, 120)}</p>
-								<div class="dock-actions">
-									{#if spotlightIsPeer}
-										<button
-											type="button"
-											class="act act-compare"
-											class:on={selected.includes(mapSpotlight.id)}
-											onclick={() => toggleCompare(mapSpotlight.id)}
-											>{selected.includes(mapSpotlight.id) ? 'Shortlisted' : 'Shortlist'}</button
+								<div class="dock-main">
+									<div class="dock-text">
+										<p class="kicker"
+											>{activePeer
+												? 'Selected'
+												: data.focus && !activePeer
+													? 'Focus charity'
+													: 'Top match'}</p
 										>
-										<button
-											type="button"
-											class="ghost"
-											onclick={() => selectPeer(mapSpotlight.id)}>Focus map</button
-										>
-									{/if}
-									{#if mapSpotlight.href}
-										<a class="act-link" href={mapSpotlight.href} target="_blank" rel="noreferrer"
-											>Profile</a
-										>
-									{/if}
+										<strong class="dock-title">{mapSpotlight.name}</strong>
+										<p class="muted dock-meta">
+											#{mapSpotlight.number}
+											{#if mapSpotlight.distanceMiles != null}
+												· {mapSpotlight.distanceMiles} mi{/if}
+											{#if mapSpotlight.income != null}· {money(mapSpotlight.income)}{/if}
+											{#if mapSpotlight.score}· match {mapSpotlight.score.total}{/if}
+										</p>
+									</div>
+									<div class="dock-side">
+										{#if spotlightAddress}
+											<button
+												type="button"
+												class="dock-address"
+												title="Click to copy address"
+												onclick={() => copyText(spotlightAddress, 'address')}
+											>
+												<span>{spotlightAddress}</span>
+												<em>{addressCopied ? 'Copied' : 'Copy'}</em>
+											</button>
+										{/if}
+										<div class="dock-actions">
+											{#if spotlightIsPeer}
+												<button
+													type="button"
+													class="act act-compare"
+													class:on={selected.includes(mapSpotlight.id)}
+													onclick={() => toggleCompare(mapSpotlight.id)}
+													>{selected.includes(mapSpotlight.id) ? 'In compare' : 'Compare'}</button
+												>
+											{/if}
+											{#if mapSpotlight.href}
+												<a
+													class="act-link"
+													href={mapSpotlight.href}
+													target="_blank"
+													rel="noreferrer">Profile</a
+												>
+											{/if}
+										</div>
+									</div>
 								</div>
 								{#if place.enabled && detailSections.length && placeCharity}
 									<PlaceDetailSections sections={detailSections} charity={placeCharity} />
@@ -1835,132 +2183,124 @@
 					{:else}
 						<ul class="peer-list">
 							{#each sortedPeers as peer, i}
+								{@const contact = contactRankById.get(peer.id)}
+								{@const chair = (peer.trustees ?? []).find((t) => t.chair)}
+								{@const trusteeCount = peer.trustees?.length ?? 0}
 								<li>
-									<!-- Mouse shortcut only: keyboard and screen readers use the title button. -->
-									<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-									<article
+									<div
 										class="peer"
 										class:active={activeId === peer.id}
 										class:picked={selected.includes(peer.id)}
+										class:overlap={overlapPeerIds.has(peer.id)}
 										id="peer-{peer.id}"
-										onclick={(e) => {
-											if (!(e.target as HTMLElement).closest('a, button')) selectPeer(peer.id);
-										}}
-										onmouseenter={() => (hoverPeerId = peer.id)}
-										onmouseleave={() => (hoverPeerId = null)}
 									>
-										<div class="peer-rank">{String(i + 1).padStart(2, '0')}</div>
-										<div class="peer-body">
-											<div class="peer-title-row">
-												<h3>
-													<button
-														type="button"
-														class="peer-title"
-														aria-pressed={activeId === peer.id}
-														onclick={() => selectPeer(peer.id)}
-														onfocus={() => (hoverPeerId = peer.id)}
-														onblur={() => (hoverPeerId = null)}
-														>{peer.name}<span class="sr-only"> (show on map)</span></button
-													>
-												</h3>
-												<span class="score" title="Match score">{peer.score.total}</span>
-											</div>
-											<div class="tags">
-												<span class="tag">{peer.sizeBand}</span>
-												{#if peer.distanceMiles != null}
-													<span class="tag">{peer.distanceMiles} mi</span>
-												{/if}
-												{#if peer.area}<span class="tag">{peer.area}</span>{/if}
-												{#each (peer.sharedTags ?? []).slice(0, 3) as tag}
-													<span class="tag accent">{tag}</span>
-												{/each}
-											</div>
-											<p class="muted purpose">{peer.purpose}</p>
-											<div class="fit" aria-label="Match breakdown">
-												<div class="fit-item purpose-fit">
-													<div class="fit-top">
-														<span>Purpose</span>
-														<strong>{matchPct(peer.score.purpose, 36)}%</strong>
-													</div>
-													<p class="fit-value">
-														{(peer.sharedTags ?? []).slice(0, 2).join(', ') ||
-															(peer.tags ?? []).slice(0, 2).join(', ') ||
-															'Theme overlap'}
-													</p>
-													<div class="track">
-														<i style="width: {barWidth(peer.score.purpose, 36)}"></i>
-													</div>
-												</div>
-												<div class="fit-item size-fit">
-													<div class="fit-top">
-														<span>Size</span>
-														<strong>{matchPct(peer.score.size, 30)}%</strong>
-													</div>
-													<p class="fit-value">{peer.sizeBand}</p>
-													<div class="track">
-														<i style="width: {barWidth(peer.score.size, 30)}"></i>
-													</div>
-												</div>
-												<div class="fit-item location-fit">
-													<div class="fit-top">
-														<span>Location</span>
-														<strong>{matchPct(peer.score.location, 30)}%</strong>
-													</div>
-													<p class="fit-value">
-														{#if peer.distanceMiles != null}
-															{peer.distanceMiles} mi{#if peer.area}
-																· {peer.area}{/if}
-														{:else}
-															{peer.area ?? peer.postcode ?? 'Nearby'}
-														{/if}
-													</p>
-													<div class="track">
-														<i style="width: {barWidth(peer.score.location, 30)}"></i>
-													</div>
-												</div>
-											</div>
-											{#if data.focus?.income != null && peer.income != null}
-												<p class="bench muted">
-													Income {money(peer.income)} ·
-													{peer.income >= data.focus.income ? '+' : ''}{Math.round(
-														((peer.income - data.focus.income) / Math.max(data.focus.income, 1)) *
-															100
-													)}% vs yours
-												</p>
+										<button
+											type="button"
+											class="peer-select"
+											aria-pressed={activeId === peer.id}
+											aria-label={`Show ${peer.name} on map`}
+											onclick={() => selectPeer(peer.id)}
+										>
+											<span class="peer-rank">{String(i + 1).padStart(2, '0')}</span>
+											<span class="peer-body">
+												<span class="peer-title-row">
+													<span class="peer-name">{peer.name}</span>
+													<span class="score" title="Match score">{peer.score.total}</span>
+												</span>
+												<span class="peer-meta-line">
+													<span class="tag">{peer.sizeBand}</span>
+													{#if peer.distanceMiles != null}
+														<span class="tag">{peer.distanceMiles} mi</span>
+													{/if}
+													{#if peerAddress(peer)}
+														<span class="tag address-tag" title={peerAddress(peer)}
+															>{peerAddress(peer)}</span
+														>
+													{/if}
+													{#each (peer.sharedTags ?? []).slice(0, 2) as tag}
+														<span class="tag accent">{tag}</span>
+													{/each}
+													{#if overlapPeerIds.has(peer.id)}
+														<span class="overlap-badge">Shared trustee</span>
+													{/if}
+												</span>
+											</span>
+										</button>
+										<span class="peer-insights" aria-label="Partnership signals">
+											{#if peer.income != null}
+												<span class="insight">
+													<span class="insight-label">Income</span>
+													<strong>{money(peer.income)}</strong>
+													{#if data.focus?.income != null}
+														<em
+															>{peer.income >= data.focus.income ? '+' : ''}{Math.round(
+																((peer.income - data.focus.income) /
+																	Math.max(data.focus.income, 1)) *
+																	100
+															)}% vs yours</em
+														>
+													{/if}
+												</span>
 											{/if}
-											<div
-												class="row-actions"
-												onclick={(e) => e.stopPropagation()}
-												onkeydown={(e) => e.stopPropagation()}
-											>
+											{#if contact}
+												<span class="insight" title={contact.reasons.join(' · ')}>
+													<span class="insight-label">Contact</span>
+													<strong>#{contact.rank}</strong>
+													<em
+														>{contact.reasons.slice(0, 2).join(' · ') || 'Worth a hello'}</em
+													>
+												</span>
+											{/if}
+											{#if trusteeCount}
 												<button
 													type="button"
-													class="act act-compare"
-													class:on={selected.includes(peer.id)}
-													onclick={() => toggleCompare(peer.id)}
+													class="insight insight-board"
+													title="Open trustee chart with all {trusteeCount} names"
+													onclick={() => openPeerBoard(peer.id)}
 												>
-													<svg viewBox="0 0 24 24" aria-hidden="true"
-														><path
-															fill="currentColor"
-															d="M7 4h3v16H7V4Zm7 0h3v16h-3V4ZM3 8h3v12H3V8Zm15 0h3v12h-3V8Z"
-														/></svg
-													>
-													{selected.includes(peer.id) ? 'Shortlisted' : 'Shortlist'}
+													<span class="insight-label">Board</span>
+													<strong>{trusteeCount} trustees</strong>
+													<em>{chair ? `Chair ${chair.name}` : 'View full chart'}</em>
 												</button>
-												<a class="act-link" href={peer.href} target="_blank" rel="noreferrer"
-													>Profile</a
+											{:else if siteHref(peer.website)}
+												<span class="insight">
+													<span class="insight-label">Reach</span>
+													<strong>Website live</strong>
+													<em>Public contact path</em>
+												</span>
+											{/if}
+										</span>
+										<div class="row-actions">
+											{#if peerAddress(peer)}
+												<button
+													type="button"
+													class="act act-address"
+													title={peerAddress(peer)}
+													onclick={() => copyText(peerAddress(peer), 'address')}
+													>Copy address</button
 												>
-												{#if siteHref(peer.website)}
-													<a
-														class="act-link"
-														href={siteHref(peer.website)!}
-														target="_blank"
-														rel="noreferrer">Website</a
-													>
-												{/if}
-											</div>
+											{/if}
+											<button
+												type="button"
+												class="act act-compare"
+												class:on={selected.includes(peer.id)}
+												onclick={() => toggleCompare(peer.id)}
+											>
+												{selected.includes(peer.id) ? 'In compare' : 'Compare'}
+											</button>
+											<a class="act-link" href={peer.href} target="_blank" rel="noreferrer"
+												>Profile</a
+											>
+											{#if siteHref(peer.website)}
+												<a
+													class="act-link"
+													href={siteHref(peer.website)!}
+													target="_blank"
+													rel="noreferrer">Web</a
+												>
+											{/if}
 										</div>
-									</article>
+									</div>
 								</li>
 							{/each}
 						</ul>
@@ -1973,6 +2313,22 @@
 					</div>
 				{/if}
 			</div>
+
+			<details class="area-fold" open={Boolean(areaBrief) || areaBusy || Boolean(areaError)}>
+				<summary>
+					Area brief
+					{#if areaBrief}
+						· {areaBrief.centre.adminDistrict ?? areaBrief.postcode}
+						{#if areaBrief.need.imdDecile != null}
+							· IMD {areaBrief.need.imdDecile}{/if}
+					{:else if areaBusy}
+						· loading…
+					{:else if areaError}
+						· unavailable
+					{/if}
+				</summary>
+				<AreaBriefPanel brief={areaBrief} gap={areaGap} busy={areaBusy} error={areaError} />
+			</details>
 		</section>
 	{:else if view === 'workspace'}
 		<section class="start" aria-labelledby="start-title">
@@ -2018,76 +2374,89 @@
 		min-height: 100vh;
 		display: grid;
 		grid-template-rows: auto auto 1fr auto;
-		grid-template-columns: minmax(0, 1fr);
-		width: min(1480px, calc(100% - 1.5rem));
+		width: min(1760px, calc(100% - 1rem));
 		margin: 0 auto;
-		padding: 0.85rem 0 1.25rem;
-		gap: 0.75rem;
+		padding: 0.35rem 0 0.45rem;
+		gap: 0.35rem;
 	}
 
 	.top {
 		position: sticky;
-		top: 0.35rem;
+		top: 0.25rem;
 		z-index: 5000;
 		display: flex;
-		flex-wrap: wrap;
+		flex-wrap: nowrap;
 		align-items: center;
-		justify-content: space-between;
-		gap: 0.75rem 1.25rem;
-		padding: 0.85rem 1rem;
-		background: var(--surface);
+		justify-content: flex-start;
+		gap: 0.55rem 0.75rem;
+		padding: 0.35rem 0.55rem;
+		background: linear-gradient(135deg, #f7fcfa 0%, #eaf7f2 55%, #f3faf7 100%);
 		border: 1px solid var(--line);
-		border-radius: var(--radius-lg);
+		border-radius: var(--radius);
 		box-shadow: var(--shadow);
 		animation: fade-up 420ms var(--ease) both;
 	}
 
 	.brand {
 		display: flex;
-		flex-wrap: wrap;
-		align-items: baseline;
-		gap: 0.55rem 0.75rem;
+		align-items: center;
+		gap: 0.4rem;
 		min-width: 0;
+		flex: none;
 	}
 
 	.wordmark {
-		font-size: 1.35rem;
+		font-size: 1.05rem;
 		text-decoration: none;
 		color: var(--ink);
+		white-space: nowrap;
 	}
 
-	.brand-pipe {
-		width: 1px;
-		height: 1rem;
-		background: var(--line-strong);
-		display: none;
-	}
-
-	@media (min-width: 820px) {
-		.brand-pipe {
-			display: block;
-		}
-	}
-
-	.brand-desc {
-		margin: 0;
-		font-size: 0.84rem;
-		color: var(--mute);
-		max-width: 34ch;
+	.top-toolbar {
+		display: flex;
+		flex: 1;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.4rem 0.65rem;
+		min-width: 0;
+		flex-wrap: wrap;
 	}
 
 	.top-nav {
 		display: flex;
-		flex-wrap: wrap;
-		gap: 0.15rem;
-		padding: 0.15rem;
-		max-width: 100%;
-		overflow-x: auto;
-		scrollbar-width: none;
-		background: var(--surface-2);
+		flex-wrap: nowrap;
+		gap: 0.08rem;
+		padding: 0.1rem;
+		background: rgba(15, 47, 44, 0.04);
 		border-radius: var(--radius);
 		border: 1px solid var(--line);
 	}
+
+	.top-nav .ghost {
+		padding: 0.28rem 0.55rem;
+		font-size: 0.78rem;
+	}
+
+	.funder-link {
+		padding: 0.28rem 0.55rem;
+		border: 1px solid transparent;
+		border-radius: var(--radius);
+		font-size: 0.78rem;
+		font-weight: 500;
+		color: var(--ink-soft);
+		text-decoration: none;
+		white-space: nowrap;
+	}
+	.funder-link:hover {
+		background: rgba(15, 47, 44, 0.05);
+		color: var(--ink);
+	}
+
+	.top-nav .ghost.on {
+		background: var(--surface-strong);
+		color: var(--ink);
+		border: 1px solid var(--line-strong);
+		box-shadow: 0 1px 2px rgba(15, 47, 44, 0.06);
 	[hidden] { display: none !important; }
 	.workspace-funders { padding: 0 0.5rem; }
 	.funding-next {
@@ -2107,56 +2476,59 @@
 	.funding-next .funding-selection { margin-top: 0.6rem; font-size: 0.75rem; color: var(--accent-ink); }
 	.compare > .funding-next { margin-bottom: 1rem; }
 
-	.top-nav .ghost.on {
-		background: var(--accent);
-		color: #fff;
-		border: 1px solid var(--accent);
-		box-shadow: 0 1px 2px rgba(22, 101, 52, 0.08);
 	}
 
 	.top-actions {
 		display: flex;
 		align-items: center;
-		gap: 0.4rem;
+		gap: 0.28rem;
 		margin-left: auto;
+		flex-wrap: nowrap;
+	}
+
+	.top-actions .secondary {
+		padding: 0.28rem 0.5rem;
+		font-size: 0.74rem;
+		white-space: nowrap;
 	}
 
 	.account-menu {
 		position: relative;
 		z-index: 5100;
-		margin-left: 0.15rem;
+		margin-left: 0.1rem;
 	}
 
 	.account-trigger {
 		display: inline-flex;
 		align-items: center;
-		gap: 0.4rem;
-		padding: 0.22rem 0.55rem 0.22rem 0.25rem;
+		gap: 0.3rem;
+		padding: 0.12rem 0.4rem 0.12rem 0.18rem;
 		border: 1px solid var(--line-strong);
 		border-radius: 999px;
-		background: var(--surface);
+		background: #fff;
 		color: var(--ink);
 		font: inherit;
-		font-size: 0.84rem;
+		font-size: 0.76rem;
 		font-weight: 700;
 		cursor: pointer;
 	}
 
 	.account-trigger:hover,
 	.account-trigger[aria-expanded='true'] {
-		border-color: var(--accent-line);
-		box-shadow: 0 0 0 3px rgba(22, 101, 52, 0.1);
+		border-color: var(--line-strong);
+		background: #f7faf9;
+		box-shadow: 0 0 0 3px rgba(15, 47, 44, 0.06);
 	}
 
 	.account-avatar {
 		display: grid;
 		place-items: center;
-		width: 1.55rem;
-		height: 1.55rem;
+		width: 1.35rem;
+		height: 1.35rem;
 		border-radius: 999px;
 		background: var(--accent);
 		color: #fff;
-		font-size: 0.72rem;
+		font-size: 0.68rem;
 		font-weight: 700;
 	}
 
@@ -2204,8 +2576,6 @@
 		font-size: 0.75rem;
 	}
 
-	.account-dropdown button,
-	.account-dropdown form button,
 	.account-dropdown .menu-link {
 		width: 100%;
 		display: block;
@@ -2223,37 +2593,26 @@
 		box-sizing: border-box;
 	}
 
-	.account-dropdown button:hover,
-	.account-dropdown form button:hover,
 	.account-dropdown .menu-link:hover {
-		background: var(--surface-2);
-		color: var(--accent-ink);
-	}
-
-	.account-dropdown .danger-item {
-		color: var(--danger);
-	}
-
-	.account-dropdown .danger-item:hover {
-		background: #fef2f2;
-		color: var(--danger);
+		background: #f3f7f6;
+		color: var(--ink);
 	}
 
 	.search-panel {
 		position: sticky;
-		top: 4.6rem;
+		top: 3.15rem;
 		z-index: 4000;
 		overflow: visible;
 		background: #fff;
 		border: 1px solid var(--line);
-		border-radius: var(--radius-lg);
-		padding: 0.55rem 0.7rem;
+		border-radius: var(--radius);
+		padding: 0.35rem 0.5rem;
 		box-shadow: var(--shadow);
 		animation: fade-up 480ms var(--ease) both;
 	}
 
 	.search-panel.expanded {
-		padding-bottom: 0.75rem;
+		padding-bottom: 0.5rem;
 		overflow: visible;
 	}
 
@@ -2275,29 +2634,29 @@
 
 	.filter-form.compact {
 		display: grid;
-		gap: 0.45rem;
+		gap: 0.28rem;
 		margin: 0;
 	}
 
 	.filter-bar {
 		display: grid;
 		grid-template-columns:
-			6.2rem
-			minmax(9rem, 1.5fr)
-			minmax(7.5rem, 9.5rem)
-			minmax(6.8rem, 7.8rem)
+			5.4rem
+			minmax(8rem, 1.5fr)
+			minmax(7rem, 9rem)
+			minmax(6.2rem, 7.2rem)
 			auto
-			minmax(6.5rem, 7.5rem)
+			minmax(5.8rem, 7rem)
 			auto
 			auto;
-		gap: 0.4rem;
+		gap: 0.3rem;
 		align-items: center;
 	}
 
 	.postcode-wrap {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr) auto;
-		gap: 0.25rem;
+		gap: 0.2rem;
 		min-width: 0;
 		align-items: center;
 	}
@@ -2308,17 +2667,17 @@
 		background: #fff;
 		color: var(--accent-ink);
 		border-radius: var(--radius);
-		padding: 0.4rem 0.45rem;
+		padding: 0.28rem 0.4rem;
 		font: inherit;
-		font-size: 0.72rem;
+		font-size: 0.68rem;
 		font-weight: 700;
 		white-space: nowrap;
 		cursor: pointer;
 	}
 
 	.locate-btn:hover:not(:disabled) {
-		background: var(--accent-soft);
-		border-color: var(--accent-line);
+		background: #f3f7f6;
+		border-color: var(--line-strong);
 	}
 
 	.locate-error {
@@ -2339,8 +2698,8 @@
 	.radius-input,
 	.income-input {
 		margin: 0;
-		padding: 0.45rem 0.55rem;
-		font-size: 0.86rem;
+		padding: 0.32rem 0.45rem;
+		font-size: 0.8rem;
 	}
 
 	.postcode-wrap .postcode-input {
@@ -2392,8 +2751,8 @@
 
 	.purpose-option:hover,
 	.purpose-option.on {
-		background: var(--surface-2);
-		color: var(--accent-ink);
+		background: #f3f7f6;
+		color: var(--ink);
 	}
 
 	.filter-bar .radius-input,
@@ -2404,26 +2763,27 @@
 		max-width: 100%;
 		appearance: none;
 		-webkit-appearance: none;
-		padding: 0.45rem 1.55rem 0.45rem 0.55rem;
+		padding: 0.32rem 1.4rem 0.32rem 0.45rem;
+		font-size: 0.78rem;
 		background-color: var(--surface-strong);
 		background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath fill='%235b736e' d='M1.1 1.2 6 6.1l4.9-4.9 1.1 1.1L6 8.3.0 2.3z'/%3E%3C/svg%3E");
 		background-repeat: no-repeat;
-		background-position: right 0.45rem center;
-		background-size: 0.65rem;
+		background-position: right 0.4rem center;
+		background-size: 0.6rem;
 	}
 
 	.filter-bar .radius-input {
-		min-width: 4.4rem;
+		min-width: 4rem;
 	}
 
 	.filter-bar .sort-input {
-		min-width: 6.4rem;
+		min-width: 5.8rem;
 	}
 
 	.search-meta {
 		margin: 0;
-		font-size: 0.78rem;
-		line-height: 1.3;
+		font-size: 0.72rem;
+		line-height: 1.25;
 	}
 
 	.filter-options {
@@ -2438,8 +2798,14 @@
 	}
 
 	.search-btn {
-		min-width: 5.2rem;
-		padding-inline: 0.85rem;
+		min-width: 4.4rem;
+		padding: 0.32rem 0.7rem;
+		font-size: 0.8rem;
+	}
+
+	.more-btn {
+		padding: 0.28rem 0.5rem;
+		font-size: 0.74rem;
 	}
 
 	.more-btn.on {
@@ -2491,16 +2857,9 @@
 
 	.suggest:hover,
 	.suggest-link:hover {
-		border-color: var(--accent);
-		color: var(--accent-ink);
-		background: var(--accent-soft);
-	}
-
-	.suggest-sep {
-		width: 1px;
-		height: 1rem;
-		background: var(--line-strong);
-		margin: 0 0.15rem;
+		border-color: var(--line-strong);
+		color: var(--ink);
+		background: #f3f7f6;
 	}
 
 	.banner {
@@ -2535,9 +2894,100 @@
 		border-radius: var(--radius-lg);
 	}
 
+	.focus.focus-compact {
+		gap: 0.45rem 0.75rem;
+		padding: 0.45rem 0.7rem;
+		margin-bottom: 0.45rem;
+		align-items: center;
+	}
+
 	.focus h1 {
 		font-size: 1.35rem;
 		margin: 0.2rem 0 0.4rem;
+	}
+
+	.focus.focus-compact h1 {
+		font-size: 1.05rem;
+		margin: 0.05rem 0 0.2rem;
+	}
+
+	.focus.focus-compact .tags {
+		margin-top: 0.15rem;
+	}
+
+	.workspace-tools {
+		margin-bottom: 0.3rem;
+	}
+
+	.saved-fold {
+		font-size: 0.78rem;
+	}
+
+	.saved-fold summary {
+		cursor: pointer;
+		font-weight: 700;
+		color: var(--ink-soft);
+	}
+
+	.saved-fold ul {
+		list-style: none;
+		margin: 0.35rem 0 0;
+		padding: 0;
+		display: grid;
+		gap: 0.25rem;
+	}
+
+	.area-fold {
+		margin-top: 0.55rem;
+		border: 1px solid var(--line);
+		border-radius: var(--radius-lg);
+		background: linear-gradient(180deg, #f7fcfa 0%, #eef8f4 100%);
+		padding: 0.55rem 0.7rem 0.65rem;
+		min-width: 0;
+		box-shadow: var(--shadow);
+	}
+
+	.area-fold summary {
+		cursor: pointer;
+		font-size: 0.86rem;
+		font-weight: 700;
+		color: var(--ink);
+		list-style: none;
+		display: flex;
+		align-items: center;
+		gap: 0.35rem;
+	}
+
+	.area-fold summary::before {
+		content: '▸';
+		color: var(--mute);
+		font-size: 0.75rem;
+	}
+
+	.area-fold[open] summary::before {
+		content: '▾';
+	}
+
+	.area-fold summary::-webkit-details-marker {
+		display: none;
+	}
+
+	.area-fold[open] summary {
+		margin-bottom: 0.45rem;
+		padding-bottom: 0.4rem;
+		border-bottom: 1px solid var(--line);
+	}
+
+	.area-fold :global(.area-brief) {
+		margin-top: 0;
+		border: 0;
+		padding: 0.15rem 0 0;
+		background: transparent;
+		box-shadow: none;
+	}
+
+	.area-fold :global(.area-head) {
+		display: none;
 	}
 
 	.clamp {
@@ -2553,17 +3003,121 @@
 	.tags {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 0.35rem;
-		margin-top: 0.55rem;
+		gap: 0.25rem;
+		margin-top: 0.28rem;
+	}
+
+	.address-tag {
+		max-width: 14rem;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.address-tag.copyable {
+		appearance: none;
+		font: inherit;
+		cursor: pointer;
+		border: 1px dashed #94a3b8;
+		background: #f8fafc;
+	}
+
+	.address-tag.copyable:hover {
+		border-color: var(--accent);
+		background: #ecfeff;
+	}
+
+	.peer-meta-line {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.22rem;
+		margin-top: 0.22rem;
+	}
+
+	.peer-insights {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 0.22rem;
+		margin-top: 0.3rem;
+	}
+
+	.insight {
+		display: grid;
+		gap: 0.08rem;
+		min-width: 0;
+		padding: 0.22rem 0.32rem;
+		border: 1px solid var(--line);
+		border-radius: 0.35rem;
+		background: #f8fafc;
+	}
+
+	.insight-label {
+		font-size: 0.58rem;
+		font-weight: 700;
+		letter-spacing: 0.04em;
+		text-transform: uppercase;
+		color: var(--mute);
+	}
+
+	.insight strong {
+		font-size: 0.74rem;
+		font-weight: 750;
+		color: var(--ink);
+		line-height: 1.2;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.insight em {
+		font-style: normal;
+		font-size: 0.64rem;
+		font-weight: 600;
+		color: var(--ink-soft);
+		line-height: 1.25;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	button.insight {
+		appearance: none;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+		width: 100%;
+	}
+
+	.insight-board {
+		border-color: #99f6e4;
+		background: #f0fdfa;
+	}
+
+	.insight-board:hover,
+	.insight-board:hover:not(:disabled),
+	.insight-board:focus-visible {
+		border-color: #2dd4bf;
+		background: #ccfbf1;
+		color: inherit;
+		outline: none;
+		transform: none;
+		box-shadow: none;
+	}
+
+	.insight-board strong {
+		color: #115e59;
 	}
 
 	.split {
 		position: relative;
 		z-index: 0;
 		display: grid;
-		grid-template-columns: 1.1fr 0.9fr;
-		gap: 0.85rem;
-		align-items: start;
+		grid-template-columns: minmax(360px, 0.95fr) minmax(440px, 1.2fr);
+		gap: 0.65rem;
+		align-items: stretch;
+		min-height: calc(100vh - 8.5rem);
+		height: calc(100vh - 8.5rem);
 	}
 
 	.map-col,
@@ -2571,26 +3125,24 @@
 		background: var(--surface);
 		border: 1px solid var(--line);
 		border-radius: var(--radius-lg);
-		padding: 0.85rem;
+		padding: 0.55rem 0.6rem;
 		box-shadow: var(--shadow);
 		min-width: 0;
+		min-height: 0;
 	}
 
 	.map-col {
 		display: grid;
-		grid-template-rows: auto minmax(360px, 52vh) auto;
-		gap: 0.55rem;
-		background: var(--surface);
-		position: sticky;
-		top: 8.75rem;
-		z-index: 1;
-		align-self: start;
+		grid-template-rows: auto minmax(0, 1fr) auto;
+		gap: 0.4rem;
+		background: linear-gradient(180deg, #f5fbf9 0%, #eaf6f2 100%);
+		overflow: hidden;
 	}
 
 	.map-stage {
-		min-height: 360px;
-		height: 52vh;
-		max-height: 620px;
+		min-height: 280px;
+		height: auto;
+		max-height: none;
 		display: flex;
 		flex-direction: column;
 		min-width: 0;
@@ -2612,7 +3164,7 @@
 	}
 
 	.dock-card {
-		padding: 0.65rem 0.7rem;
+		padding: 0.45rem 0.55rem;
 		border: 1px solid var(--line);
 		border-radius: var(--radius);
 		background: var(--surface);
@@ -2624,58 +3176,107 @@
 		border-color: var(--line);
 	}
 
+	.dock-main {
+		display: grid;
+		grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+		gap: 0.45rem 0.65rem;
+		align-items: start;
+	}
+
 	.dock-title {
 		display: block;
-		font-family: var(--font-serif);
-		font-size: 1.02rem;
-		margin: 0.15rem 0 0.25rem;
-		line-height: 1.25;
+		font-family: 'Newsreader', Georgia, serif;
+		font-size: 0.95rem;
+		margin: 0.05rem 0 0.12rem;
+		line-height: 1.2;
 	}
 
-	.dock-meta,
-	.dock-purpose {
+	.dock-meta {
 		margin: 0;
-		font-size: 0.8rem;
+		font-size: 0.74rem;
 	}
 
-	.dock-purpose {
-		margin-top: 0.35rem;
-		display: -webkit-box;
-		-webkit-line-clamp: 2;
-		line-clamp: 2;
-		-webkit-box-orient: vertical;
+	.dock-side {
+		display: grid;
+		gap: 0.3rem;
+		min-width: 0;
+	}
+
+	.dock-address {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.45rem;
+		width: 100%;
+		margin: 0;
+		padding: 0.28rem 0.4rem;
+		border: 1px dashed #94a3b8;
+		border-radius: 0.35rem;
+		background: #f8fafc;
+		color: var(--ink);
+		font: inherit;
+		font-size: 0.76rem;
+		font-weight: 600;
+		text-align: left;
+		cursor: pointer;
+	}
+
+	.dock-address span {
+		min-width: 0;
 		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.dock-address em {
+		flex: none;
+		font-style: normal;
+		font-size: 0.64rem;
+		font-weight: 750;
+		letter-spacing: 0.04em;
+		text-transform: uppercase;
+		color: var(--ink-soft);
+	}
+
+	.dock-address:hover,
+	.dock-address:focus-visible {
+		border-color: var(--accent);
+		background: #ecfeff;
+		outline: none;
 	}
 
 	.dock-actions {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 0.35rem;
-		margin-top: 0.55rem;
+		gap: 0.3rem;
+		margin-top: 0;
 		align-items: center;
 	}
 
 	.list-col {
-		background: var(--surface);
-		max-height: calc(100vh - 7.5rem);
+		background: linear-gradient(180deg, #f8fcfa 0%, #eef7f3 100%);
+		max-height: none;
+		height: 100%;
 		overflow: auto;
-		position: sticky;
-		top: 0.65rem;
+		display: flex;
+		flex-direction: column;
 	}
 
 	.col-head {
 		display: flex;
 		justify-content: space-between;
 		gap: 0.75rem;
-		margin-bottom: 0.7rem;
+		margin-bottom: 0.35rem;
+		flex: none;
 	}
 
 	.col-head h2 {
-		font-size: 1.1rem;
+		font-size: 1rem;
 	}
 
 	.col-head .muted {
-		margin: 0.2rem 0 0;
+		margin: 0.1rem 0 0;
+		font-size: 0.78rem;
 	}
 
 	/* Place (only visible parts: the toggle, and the panel column while Place is on) */
@@ -2791,18 +3392,17 @@
 		margin: 0;
 		padding: 0;
 		display: grid;
-		gap: 0.55rem;
+		gap: 0.28rem;
+		flex: 1;
+		min-height: 0;
 	}
 
 	.peer {
-		display: grid;
-		grid-template-columns: 2rem 1fr;
-		gap: 0.45rem;
-		padding: 0.75rem 0.7rem;
+		padding: 0.38rem 0.45rem 0.4rem 0.48rem;
 		border: 1px solid var(--line);
-		border-radius: var(--radius);
-		background: var(--surface);
-		cursor: pointer;
+		border-radius: 0.55rem;
+		background: #fff;
+		box-shadow: none;
 		transition:
 			border-color 140ms var(--ease),
 			background 140ms var(--ease),
@@ -2810,31 +3410,185 @@
 	}
 
 	.peer:hover {
-		border-color: var(--accent-line);
-		background: var(--surface);
-		box-shadow: 0 6px 18px rgba(22, 101, 52, 0.1);
-	}
-
-	.peer:focus-visible {
-		outline: 2px solid var(--accent);
-		outline-offset: 2px;
+		border-color: #c9d2cf;
+		background: #f6f7f7;
+		box-shadow: 0 4px 14px rgba(15, 47, 44, 0.05);
 	}
 
 	.peer.active {
-		border-color: var(--accent);
-		background: var(--accent-soft);
-		box-shadow: 0 0 0 1px rgba(22, 101, 52, 0.22);
+		border-color: #c9d2cf;
+		background: #f3f4f4;
+		box-shadow:
+			inset 3px 0 0 var(--accent),
+			0 1px 2px rgba(15, 47, 44, 0.04);
 	}
 
 	.peer.picked {
-		box-shadow: inset 3px 0 0 var(--accent);
+		border-color: #e8c48a;
+		background: #fffcf5;
+		box-shadow: inset 3px 0 0 #c2410c;
 	}
 
 	.peer.active.picked {
-		border-color: var(--accent-line);
+		border-color: #c9d2cf;
+		background: #f3f4f4;
 		box-shadow:
 			inset 3px 0 0 var(--accent),
-			0 0 0 1px var(--accent-line);
+			0 1px 2px rgba(15, 47, 44, 0.04);
+	}
+
+	.peer.overlap:not(.active):not(.picked) {
+		box-shadow: inset 3px 0 0 #b45309;
+	}
+
+	.overlap-badge {
+		display: inline-flex;
+		margin-top: 0;
+		padding: 0.08rem 0.32rem;
+		border-radius: 999px;
+		background: #ffedd5;
+		color: #9a3412;
+		font-size: 0.6rem;
+		font-weight: 700;
+		width: fit-content;
+	}
+
+	.contact-badge {
+		display: inline-flex;
+		flex-wrap: nowrap;
+		gap: 0.2rem;
+		margin-top: 0;
+		padding: 0.08rem 0.32rem;
+		border-radius: 999px;
+		background: #eef3f2;
+		border: 1px solid var(--line);
+		color: var(--ink-soft);
+		font-size: 0.6rem;
+		font-weight: 700;
+		width: fit-content;
+		max-width: 100%;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.contact-badge.top {
+		background: #f3f7f6;
+		border-color: #c5d9d4;
+		color: var(--accent-ink);
+	}
+
+	.gap-banner {
+		display: grid;
+		gap: 0.2rem;
+		margin: 0 0 0.75rem;
+		padding: 0.7rem 0.85rem;
+		border-radius: 0.7rem;
+		border: 1px solid #fed7aa;
+		background: #fff7ed;
+	}
+
+	.gap-banner.high {
+		border-color: #fecaca;
+		background: #fef2f2;
+	}
+
+	.gap-banner.medium {
+		border-color: #fde68a;
+		background: #fffbeb;
+	}
+
+	.saved-row {
+		margin: 0 0 0.75rem;
+		padding: 0.65rem 0.75rem;
+		border: 1px solid var(--line);
+		border-radius: 0.7rem;
+		background: #fff;
+	}
+
+	.saved-row ul {
+		list-style: none;
+		margin: 0.35rem 0 0;
+		padding: 0;
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.45rem;
+	}
+
+	.saved-row li {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.35rem;
+		padding: 0.25rem 0.45rem;
+		border-radius: 999px;
+		background: #f3f7f6;
+		border: 1px solid var(--line);
+		font-size: 0.8rem;
+	}
+
+	.saved-row a {
+		color: var(--accent-ink);
+		font-weight: 650;
+		text-decoration: none;
+	}
+
+	.tiny-btn {
+		font-size: 0.7rem !important;
+		padding: 0.1rem 0.35rem !important;
+	}
+
+	.shared-trustees.alert {
+		border-color: #fdba74;
+		background: linear-gradient(180deg, #fff7ed 0%, #ffedd5 100%);
+	}
+
+	.overlap-lead {
+		margin: 0.15rem 0 0.45rem;
+		font-size: 0.92rem;
+	}
+
+	.overlap-none {
+		margin: 0 0 0.75rem;
+	}
+
+	.peer-select {
+		display: grid;
+		grid-template-columns: 1.6rem 1fr;
+		gap: 0.35rem;
+		width: 100%;
+		margin: 0;
+		padding: 0;
+		border: 0;
+		border-radius: 0;
+		background: transparent;
+		box-shadow: none;
+		text-align: left;
+		font: inherit;
+		font-weight: inherit;
+		color: inherit;
+		cursor: pointer;
+	}
+
+	/* Kill global button:hover dark-green wash on peer cards */
+	.peer-select:hover:not(:disabled),
+	.peer-select:focus:not(:disabled),
+	.peer-select:active:not(:disabled) {
+		background: transparent;
+		color: inherit;
+		border-color: transparent;
+		box-shadow: none;
+		transform: none;
+	}
+
+	.peer-select:focus-visible {
+		outline: 2px solid var(--ink-soft);
+		outline-offset: 2px;
+		border-radius: 0.4rem;
+	}
+
+	.peer-body {
+		display: grid;
+		min-width: 0;
 	}
 
 	.peer-rank {
@@ -2852,133 +3606,38 @@
 		align-items: start;
 	}
 
-	.peer h3 {
-		font-size: 1rem;
-		font-family: var(--font-sans);
+	.peer-name {
+		font-size: 0.88rem;
+		font-family: 'Plus Jakarta Sans', sans-serif;
 		font-weight: 700;
 		letter-spacing: -0.01em;
+		line-height: 1.2;
 	}
 
 	.score {
-		font-size: 0.8rem;
+		font-size: 0.7rem;
 		font-weight: 700;
-		color: var(--accent-ink);
-		background: var(--accent-soft);
+		color: var(--ink-soft);
+		background: #eef3f2;
+		border: 1px solid var(--line);
 		border-radius: 0.3rem;
-		padding: 0.12rem 0.4rem;
+		padding: 0.06rem 0.28rem;
 		font-variant-numeric: tabular-nums;
 	}
 
 	.purpose {
-		margin: 0.4rem 0 0.5rem;
-		font-size: 0.84rem;
-		display: -webkit-box;
-		-webkit-line-clamp: 2;
-		line-clamp: 2;
-		-webkit-box-orient: vertical;
-		overflow: hidden;
-	}
-
-	.fit {
-		display: grid;
-		grid-template-columns: repeat(3, minmax(0, 1fr));
-		gap: 0.45rem;
-		margin-top: 0.15rem;
-	}
-
-	.fit-item {
-		padding: 0.45rem 0.5rem 0.5rem;
-		border-radius: 0.55rem;
-		background: var(--surface-2);
-		border: 1px solid transparent;
-		min-width: 0;
-	}
-
-	.fit-top {
-		display: flex;
-		justify-content: space-between;
-		align-items: baseline;
-		gap: 0.35rem;
-		margin-bottom: 0.35rem;
-	}
-
-	.fit-top span {
-		font-size: 0.65rem;
-		font-weight: 700;
-		letter-spacing: 0.04em;
-		text-transform: uppercase;
-		color: var(--mute);
-	}
-
-	.fit-top strong {
-		font-size: 0.84rem;
-		font-weight: 750;
-		font-variant-numeric: tabular-nums;
-		color: var(--ink);
-	}
-
-	.fit-value {
-		margin: 0 0 0.4rem;
-		font-size: 0.74rem;
-		font-weight: 650;
-		color: var(--ink-soft);
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-
-	.track {
-		height: 0.34rem;
-		border-radius: 999px;
-		background: var(--line);
-		overflow: hidden;
-	}
-
-	.track i {
-		display: block;
-		height: 100%;
-		border-radius: inherit;
-	}
-
-	.purpose-fit .track i {
-		background: var(--fit-purpose);
-	}
-
-	.size-fit .track i {
-		background: var(--fit-size);
-	}
-
-	.location-fit .track i {
-		background: var(--fit-location);
-	}
-
-	.purpose-fit {
-		background: var(--fit-purpose-soft);
-		border-color: transparent;
-	}
-
-	.size-fit {
-		background: var(--fit-size-soft);
-		border-color: transparent;
-	}
-
-	.location-fit {
-		background: var(--fit-location-soft);
-		border-color: transparent;
-	}
-
-	.bench {
-		margin: 0.45rem 0 0;
-		font-size: 0.78rem;
+		margin: 0.35rem 0 0;
+		font-size: 0.82rem;
+		line-height: 1.35;
 	}
 
 	.row-actions {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 0.4rem;
+		gap: 0.25rem;
 		align-items: center;
-		margin-top: 0.7rem;
-		padding-top: 0.65rem;
+		margin-top: 0.28rem;
+		padding-top: 0.28rem;
 		border-top: 1px solid var(--line);
 	}
 
@@ -2988,10 +3647,10 @@
 		gap: 0.35rem;
 		appearance: none;
 		font: inherit;
-		font-size: 0.78rem;
+		font-size: 0.72rem;
 		font-weight: 700;
 		letter-spacing: 0.01em;
-		padding: 0.42rem 0.7rem;
+		padding: 0.28rem 0.55rem;
 		border-radius: 999px;
 		border: 1px solid transparent;
 		cursor: pointer;
@@ -3004,40 +3663,21 @@
 			box-shadow 140ms var(--ease);
 	}
 
+	.act-address {
+		background: #f8fafc;
+		color: var(--ink-soft);
+		border-color: #cbd5e1;
+	}
+
+	.act-address:hover:not(:disabled) {
+		background: #ecfeff;
+		border-color: #67e8f9;
+		color: var(--ink);
+	}
+
 	button.act:hover:not(:disabled) {
 		/* keep variant colours — override global ink hover */
 		transform: none;
-	}
-
-	.act svg {
-		width: 0.9rem;
-		height: 0.9rem;
-		flex-shrink: 0;
-	}
-
-	.act-map {
-		background: var(--surface-2);
-		color: var(--accent-ink);
-		border-color: var(--accent-line);
-	}
-
-	.act-map:hover:not(:disabled) {
-		background: var(--accent-soft);
-		border-color: var(--accent-line);
-		color: var(--accent);
-	}
-
-	.act-map.on {
-		background: var(--accent);
-		border-color: var(--accent);
-		color: #fff;
-		box-shadow: 0 4px 12px rgba(22, 101, 52, 0.28);
-	}
-
-	.act-map.on:hover:not(:disabled) {
-		background: var(--accent-hover);
-		border-color: var(--accent-hover);
-		color: #fff;
 	}
 
 	.act-compare {
@@ -3107,12 +3747,12 @@
 		padding: 0.95rem 1rem;
 		border-radius: var(--radius-lg);
 		border: 1px solid var(--line);
-		background: var(--surface);
+		background: #f7faf9;
 	}
 
 	.brief.llm {
-		border-color: var(--accent-line);
-		background: var(--accent-soft);
+		border-color: var(--line-strong);
+		background: #f3f7f6;
 	}
 
 	.brief-head {
@@ -3423,7 +4063,7 @@
 		width: 1.5rem;
 		height: 0.45rem;
 		border-radius: 999px;
-		background: var(--accent-line);
+		background: #b8d0ca;
 	}
 
 	.trustee-toolbar {
@@ -3458,8 +4098,8 @@
 	}
 
 	.tree-node.open {
-		border-color: var(--accent-line);
-		box-shadow: 0 0 0 1px rgba(22, 101, 52, 0.12);
+		border-color: var(--line-strong);
+		box-shadow: 0 0 0 1px rgba(15, 47, 44, 0.06);
 	}
 
 	.tree-parent,
@@ -3479,10 +4119,14 @@
 	}
 
 	.tree-parent:hover,
+	.tree-child:hover {
+		background: #f3f7f6;
+	}
+
 	.tree-parent.on,
-	.tree-child:hover,
 	.tree-child.on {
-		background: var(--accent-soft);
+		background: #eef3f2;
+		box-shadow: inset 3px 0 0 var(--accent);
 	}
 
 	.tree-parent.shared {
@@ -3546,92 +4190,9 @@
 		box-shadow: inset 3px 0 0 var(--focus, #1d4ed8);
 	}
 
-	.detail-meta {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0.35rem;
-		margin: 0.45rem 0 0.55rem;
-	}
-
 	.detail-lede {
 		margin: 0 0 0.75rem;
 		font-size: 0.9rem;
-	}
-
-	.crumb {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0.35rem;
-		align-items: center;
-		margin-bottom: 0.45rem;
-		font-size: 0.8rem;
-	}
-
-	.hierarchy-cards {
-		list-style: none;
-		margin: 0;
-		padding: 0;
-		display: grid;
-		gap: 0.45rem;
-		counter-reset: none;
-	}
-
-	.hierarchy-cards > li {
-		display: grid;
-		grid-template-columns: 1fr auto;
-		gap: 0.4rem;
-		align-items: center;
-	}
-
-	.hierarchy-card {
-		display: grid;
-		grid-template-columns: 1.6rem 1fr;
-		gap: 0.55rem;
-		align-items: start;
-		text-align: left;
-		width: 100%;
-		border: 1px solid var(--line);
-		border-radius: var(--radius);
-		background: #fff;
-		padding: 0.55rem 0.65rem;
-		cursor: pointer;
-		font: inherit;
-		color: inherit;
-	}
-
-	.hierarchy-card:hover {
-		border-color: var(--accent);
-		background: var(--accent-soft);
-	}
-
-	.hier-step {
-		display: grid;
-		place-items: center;
-		width: 1.45rem;
-		height: 1.45rem;
-		border-radius: 999px;
-		background: var(--accent);
-		color: #fff;
-		font-size: 0.72rem;
-		font-weight: 700;
-		margin-top: 0.1rem;
-	}
-
-	.hier-body {
-		display: grid;
-		gap: 0.15rem;
-	}
-
-	.hier-body strong {
-		font-size: 0.92rem;
-	}
-
-	.overlap-list {
-		list-style: none;
-		margin: 0.65rem 0 0;
-		padding: 0;
-		display: grid;
-		gap: 0.35rem;
 	}
 
 	.empty-inline {
@@ -3675,6 +4236,11 @@
 			grid-template-columns: 1fr;
 		}
 
+		.split {
+			height: auto;
+			min-height: 0;
+		}
+
 		.filter-bar {
 			grid-template-columns: 1fr 1fr;
 		}
@@ -3701,17 +4267,21 @@
 		.list-col {
 			position: static;
 			max-height: none;
+			height: auto;
 		}
 
 		.map-col {
-			grid-template-rows: auto minmax(240px, 40vh) auto;
+			grid-template-rows: auto minmax(240px, 42vh) auto;
 		}
 
 		.map-stage {
-			height: 40vh;
+			height: 42vh;
 			max-height: 420px;
 		}
 
+		.dock-main {
+			grid-template-columns: 1fr;
+		}
 
 		.compare-grid {
 			grid-template-columns: 1fr;
@@ -3723,7 +4293,7 @@
 	}
 
 	@media (max-width: 520px) {
-		.fit {
+		.peer-insights {
 			grid-template-columns: 1fr;
 		}
 

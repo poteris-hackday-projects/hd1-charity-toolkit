@@ -175,7 +175,25 @@
 				{data.library.meta.attribution} <a href={data.library.meta.sourceUrl}>Original export ↗</a>
 			</p>
 		{:else}
-			<div class="empty">{data.libraryError}</div>
+			<div class="empty">
+				<p>{data.libraryError}</p>
+				<div class="import-help">
+					<p><strong>Import the local grant snapshot</strong></p>
+					<ol>
+						<li>
+							<code>python3 scripts/refresh_funder_data.py --output data/snapshots/RUN_ID</code>
+						</li>
+						<li>
+							<code>python3 scripts/import_funder_snapshot.py data/snapshots/RUN_ID --local</code>
+						</li>
+						<li>Restart <code>pnpm dev</code> and reopen Past awards</li>
+					</ol>
+					<p class="hint">
+						Full steps are in <code>docs/funders.md</code>. Until then, reviewed programmes still
+						work on Funders.
+					</p>
+				</div>
+			</div>
 		{/if}
 		<footer>
 			<a href="/funders">Back to Funders</a><span>
@@ -369,6 +387,28 @@
 		border: 1px dashed #c7d1bf;
 		border-radius: 10px;
 		line-height: 1.6;
+	}
+	.import-help {
+		margin-top: 1rem;
+		padding: 1rem;
+		border-radius: 0.65rem;
+		background: #f4faf6;
+		border: 1px solid #d7e5df;
+	}
+	.import-help ol {
+		margin: 0.5rem 0;
+		padding-left: 1.2rem;
+		display: grid;
+		gap: 0.35rem;
+	}
+	.import-help code {
+		font-size: 0.82rem;
+		word-break: break-word;
+	}
+	.import-help .hint {
+		margin: 0.5rem 0 0;
+		font-size: 0.88rem;
+		color: #626d62;
 	}
 	footer {
 		margin-top: 45px;

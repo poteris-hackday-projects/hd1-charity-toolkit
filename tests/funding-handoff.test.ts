@@ -49,6 +49,15 @@ test('register mappings preserve zeroes and never confuse countries or self peer
 	assert.equal(fundingContext(new URLSearchParams('country=sc')).country, 'Scotland');
 	assert.equal(fundingContext(new URLSearchParams('country=ni')).country, 'Northern Ireland');
 	assert.equal(fundingContext(new URLSearchParams('country=ew')).country, undefined);
+	assert.equal(
+		fundingContext(new URLSearchParams('country=ew&area=Cardiff, CF10 1EP')).country,
+		'Wales'
+	);
+	assert.equal(
+		fundingContext(new URLSearchParams('country=ew&area=Hackney, E2 7DG')).country,
+		'England'
+	);
+	assert.equal(fundingContext(new URLSearchParams('country=Wales')).country, 'Wales');
 });
 
 test('handoff does not turn untrusted return links into external navigation', () => {

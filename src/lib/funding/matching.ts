@@ -26,6 +26,7 @@ export type Check = {
 };
 export interface PeerEvidence {
 	funderId: string;
+	funderName?: string;
 	peerCount: number;
 	evidence: { recipient_name: string; amount: number; award_date: string; source_url: string }[];
 }

@@ -66,6 +66,8 @@ export type GeoPoint = {
 	postcode?: string;
 	adminDistrict?: string | null;
 	region?: string | null;
+	/** Nation from postcodes.io (England, Wales, Scotland, …). */
+	country?: string | null;
 };
 
 export type PeerSearchInput = {
@@ -283,6 +285,7 @@ export async function geocode(postcode: string): Promise<GeoPoint | null> {
 				postcode?: string;
 				admin_district?: string | null;
 				region?: string | null;
+				country?: string | null;
 			};
 		};
 		if (!data.result) return null;
@@ -291,7 +294,8 @@ export async function geocode(postcode: string): Promise<GeoPoint | null> {
 			lng: data.result.longitude,
 			postcode: data.result.postcode,
 			adminDistrict: data.result.admin_district ?? null,
-			region: data.result.region ?? null
+			region: data.result.region ?? null,
+			country: data.result.country ?? null
 		};
 	} catch {
 		return null;
@@ -323,6 +327,7 @@ async function bulkGeocode(postcodes: string[]): Promise<Map<string, GeoPoint>> 
 					postcode: string;
 					admin_district?: string | null;
 					region?: string | null;
+					country?: string | null;
 				} | null;
 			}[];
 		};
@@ -333,7 +338,8 @@ async function bulkGeocode(postcodes: string[]): Promise<Map<string, GeoPoint>> 
 				lng: row.result.longitude,
 				postcode: row.result.postcode,
 				adminDistrict: row.result.admin_district ?? null,
-				region: row.result.region ?? null
+				region: row.result.region ?? null,
+				country: row.result.country ?? null
 			};
 			out.set(row.query.replace(/\s+/g, '').toUpperCase(), point);
 			out.set(row.result.postcode.replace(/\s+/g, '').toUpperCase(), point);

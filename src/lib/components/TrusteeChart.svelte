@@ -29,72 +29,85 @@
 </script>
 
 <div class="chart" class:person={rootKind === 'person'} class:org={rootKind === 'org'}>
-	<div class="chart-root">
-		<div class="node root-node" class:person={rootKind === 'person'} class:org={rootKind === 'org'}>
-			<span class="node-kind">{rootKind === 'person' ? 'Trustee' : 'Charity'}</span>
-			<strong class="node-title">{rootTitle}</strong>
-			<span class="node-sub">{rootSubtitle}</span>
-			{#if rootBadges.length}
-				<div class="node-badges">
-					{#each rootBadges as badge}
-						<span class="badge" class:chair={badge.kind === 'chair'} class:shared={badge.kind === 'shared'}
-							>{badge.label}</span
-						>
-					{/each}
-				</div>
-			{/if}
-		</div>
-	</div>
+	<ul class="org-tree">
+		<li class="org-root">
+			<div class="node root-node" class:person={rootKind === 'person'} class:org={rootKind === 'org'}>
+				<span class="node-kind">{rootKind === 'person' ? 'Trustee' : 'Charity'}</span>
+				<strong class="node-title">{rootTitle}</strong>
+				<span class="node-sub">{rootSubtitle}</span>
+				{#if rootBadges.length}
+					<div class="node-badges">
+						{#each rootBadges as badge}
+							<span
+								class="badge"
+								class:chair={badge.kind === 'chair'}
+								class:shared={badge.kind === 'shared'}>{badge.label}</span
+							>
+						{/each}
+					</div>
+				{/if}
+			</div>
 
-	{#if children.length}
-		<div class="chart-spine" aria-hidden="true"></div>
-		{#if children.length > 1}
-			<div class="chart-rail" aria-hidden="true"></div>
-		{/if}
-		<ul class="chart-children" style="--n: {children.length}">
-			{#each children as child}
-				<li>
-					<div class="child-stem" aria-hidden="true"></div>
-					<button
-						type="button"
-						class="node child-node"
-						class:on={activeChildId === child.id}
-						onclick={() => onSelectChild?.(child.id)}
-					>
-						<strong class="node-title">{child.title}</strong>
-						<span class="node-sub">{child.subtitle}</span>
-						{#if child.badges?.length}
-							<div class="node-badges">
-								{#each child.badges as badge}
-									<span
-										class="badge"
-										class:chair={badge.kind === 'chair'}
-										class:shared={badge.kind === 'shared'}>{badge.label}</span
-									>
-								{/each}
-							</div>
-						{/if}
-					</button>
-					{#if child.href}
-						<a class="node-link" href={child.href} target="_blank" rel="noreferrer">Profile</a>
-					{/if}
-				</li>
-			{/each}
-		</ul>
-	{:else}
-		<p class="chart-empty muted">No linked organisations in this search set.</p>
-	{/if}
+			{#if children.length}
+				<ul class="org-children" class:single={children.length === 1}>
+					{#each children as child}
+						<li>
+							<button
+								type="button"
+								class="node child-node"
+								class:on={activeChildId === child.id}
+								onclick={() => onSelectChild?.(child.id)}
+							>
+								<strong class="node-title">{child.title}</strong>
+								<span class="node-sub">{child.subtitle}</span>
+								{#if child.badges?.length}
+									<div class="node-badges">
+										{#each child.badges as badge}
+											<span
+												class="badge"
+												class:chair={badge.kind === 'chair'}
+												class:shared={badge.kind === 'shared'}>{badge.label}</span
+											>
+										{/each}
+									</div>
+								{/if}
+							</button>
+							{#if child.href}
+								<a class="node-link" href={child.href} target="_blank" rel="noreferrer">Profile</a>
+							{/if}
+						</li>
+					{/each}
+				</ul>
+			{:else}
+				<p class="chart-empty muted">No linked organisations in this search set.</p>
+			{/if}
+		</li>
+	</ul>
 </div>
 
 <style>
 	.chart {
+		--line: #b8d0ca;
+		--ink: #0f2f2c;
+		--mute: #5b736e;
+		--accent: #0f766e;
+		--surface: #ffffff;
+		--branch: #94a3b8;
 		padding: 0.35rem 0.15rem 0.5rem;
 		overflow-x: auto;
 	}
 
-	.chart-root {
+	.org-tree,
+	.org-children {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+	}
+
+	.org-root {
 		display: flex;
-		justify-content: center;
+		flex-direction: column;
+		align-items: center;
 	}
 
 	.node {
@@ -111,6 +124,8 @@
 	}
 
 	.root-node {
+		position: relative;
+		z-index: 1;
 		min-width: min(18rem, 100%);
 		max-width: 22rem;
 		border-width: 2px;
@@ -175,45 +190,90 @@
 		color: var(--highlight);
 	}
 
-	.chart-spine {
-		width: 2px;
-		height: 1.1rem;
-		margin: 0 auto;
-		background: var(--accent-soft);
-		border-radius: 999px;
-	}
-
-	.chart-rail {
-		height: 2px;
-		margin: 0 auto;
-		width: min(100%, calc(var(--n, 2) * 12rem));
-		max-width: calc(100% - 2rem);
-		background: var(--line-strong);
-		border-radius: 999px;
-	}
-
-	.chart-children {
-		list-style: none;
-		margin: 0;
-		padding: 0 0.25rem;
+	/* Vertical drop from root into the children row */
+	.org-children {
 		display: flex;
-		flex-wrap: wrap;
+		flex-wrap: nowrap;
 		justify-content: center;
-		gap: 0.75rem 1rem;
+		align-items: flex-start;
+		gap: 0;
+		padding-top: 1.15rem;
+		position: relative;
 	}
 
-	.chart-children > li {
+	.org-children::before {
+		content: '';
+		position: absolute;
+		top: 0;
+		left: 50%;
+		width: 2px;
+		height: 1.15rem;
+		background: var(--branch);
+		transform: translateX(-50%);
+	}
+
+	.org-children.single::before {
+		height: 1.15rem;
+	}
+
+	.org-children > li {
+		position: relative;
 		display: grid;
 		justify-items: center;
 		gap: 0.35rem;
-		flex: 0 1 13rem;
+		flex: 0 0 auto;
+		width: 13rem;
+		padding: 1.15rem 0.45rem 0;
 	}
 
-	.child-stem {
+	/* Horizontal arms + vertical stem into each child (centered on card) */
+	.org-children > li::before,
+	.org-children > li::after {
+		content: '';
+		position: absolute;
+		top: 0;
+		right: 50%;
+		border-top: 2px solid var(--branch);
+		width: 50%;
+		height: 1.15rem;
+		box-sizing: border-box;
+	}
+
+	.org-children > li::after {
+		right: auto;
+		left: 50%;
+		border-left: 2px solid var(--branch);
+	}
+
+	/* No outward arm past the first / last child */
+	.org-children > li:first-child::before,
+	.org-children > li:last-child::after {
+		border: 0 none;
+	}
+
+	/* Last child's vertical stem comes from ::before's right edge */
+	.org-children > li:last-child::before {
+		border-right: 2px solid var(--branch);
+		border-radius: 0 0.35rem 0 0;
+	}
+
+	.org-children > li:first-child::after {
+		border-radius: 0.35rem 0 0 0;
+	}
+
+	/* One child: spine only, no side arms */
+	.org-children > li:only-child::before {
+		border: 0 none;
 		width: 2px;
-		height: 0.85rem;
-		background: var(--line-strong);
-		border-radius: 999px;
+		left: 50%;
+		right: auto;
+		background: var(--branch);
+		transform: translateX(-50%);
+		border-radius: 0;
+	}
+
+	.org-children > li:only-child::after {
+		display: none;
 	}
 
 	.child-node {
@@ -273,18 +333,33 @@
 	}
 
 	@media (max-width: 720px) {
-		.chart-rail {
+		.org-children {
+			flex-direction: column;
+			align-items: center;
+			padding-top: 1.15rem;
+		}
+
+		.org-children > li {
+			width: min(100%, 18rem);
+			padding-top: 1.15rem;
+		}
+
+		.org-children > li::before,
+		.org-children > li::after {
 			display: none;
 		}
 
-		.chart-children {
-			flex-direction: column;
-			align-items: center;
-		}
-
-		.chart-children > li {
-			flex: 0 1 auto;
-			width: min(100%, 18rem);
+		.org-children > li::before {
+			content: '';
+			display: block;
+			position: absolute;
+			top: 0;
+			left: 50%;
+			width: 2px;
+			height: 1.15rem;
+			border: 0;
+			background: var(--branch);
+			transform: translateX(-50%);
 		}
 	}
 </style>

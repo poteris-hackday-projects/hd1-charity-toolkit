@@ -63,8 +63,8 @@ export async function POST({ request }) {
 		maxPeers?: unknown;
 	};
 	const maxPeers = Math.min(
-		5,
-		Math.max(1, Math.round(typeof payload.maxPeers === 'number' ? payload.maxPeers : 3))
+		8,
+		Math.max(1, Math.round(typeof payload.maxPeers === 'number' ? payload.maxPeers : 5))
 	);
 	const peers = Array.isArray(payload.peers)
 		? payload.peers

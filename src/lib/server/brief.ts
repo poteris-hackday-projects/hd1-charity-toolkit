@@ -129,7 +129,7 @@ export async function buildPeerBrief(input: {
 	requester?: RequesterOrg | null;
 	maxPeers?: number;
 }): Promise<PeerBrief> {
-	const maxPeers = Math.min(5, Math.max(1, Math.round(input.maxPeers ?? 3)));
+	const maxPeers = Math.min(8, Math.max(1, Math.round(input.maxPeers ?? 5)));
 	const peers = input.peers.slice(0, maxPeers);
 	const query = (input.query ?? '').trim();
 	if (!peers.length) {

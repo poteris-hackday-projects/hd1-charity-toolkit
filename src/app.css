@@ -14,19 +14,19 @@
 	--surface: #ffffff;
 	--surface-strong: #ffffff;
 	--surface-2: #f4f4f5;
-	--panel: #ffffff;
-	--accent: #166534;
-	--accent-hover: #15803d;
-	--accent-ink: #14532d;
-	--accent-soft: #f0f7f2;
+	--panel: #edf7f3;
+	--accent: #0f5f59;
+	--accent-hover: #0a4e49;
+	--accent-ink: #0c4f49;
+	--accent-soft: #e7f3f0;
 	--accent-line: #bfdcc8;
 	--highlight: #a14a07;
 	--highlight-soft: #fdf6ec;
 	--highlight-line: #ecd3b0;
-	--focus: var(--highlight);
-	--focus-soft: var(--highlight-soft);
+	--focus: #b45309;
+	--focus-soft: #fff7ed;
 	--sky: #2b5f8f;
-	--sky-soft: #eef4fa;
+	--sky-soft: #e8f4fc;
 	--sky-line: #c9dbec;
 	--fit-purpose: var(--accent);
 	--fit-purpose-soft: var(--accent-soft);
@@ -139,7 +139,7 @@ button.secondary,
 
 button.secondary:hover:not(:disabled),
 .btn.secondary:hover {
-	background: var(--surface-2);
+	background: #f3f7f6;
 	border-color: var(--line-strong);
 	color: var(--ink);
 }
@@ -152,7 +152,7 @@ button.ghost {
 }
 
 button.ghost:hover:not(:disabled) {
-	background: var(--surface-2);
+	background: rgba(15, 47, 44, 0.05);
 	color: var(--ink);
 }
 
@@ -161,7 +161,7 @@ button.accent {
 }
 
 button.accent:hover:not(:disabled) {
-	background: var(--accent-hover);
+	background: #0a4e49;
 }
 
 label.field {
@@ -230,9 +230,9 @@ select:focus {
 }
 
 .tag.accent {
-	background: var(--surface-2);
-	border-color: var(--line-strong);
-	color: var(--ink);
+	background: var(--accent-soft);
+	border-color: #c5d9d4;
+	color: var(--accent-ink);
 }
 
 .tag.warn {
